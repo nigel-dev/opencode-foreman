@@ -25,6 +25,8 @@ export type Reply =
   | { readonly type: "quota" }
   /** What it classifies as `provider.rate-limit` with `retryAfterMs`: a 429 rate limit error with `retry-after`. */
   | { readonly type: "rate-limit"; readonly retryAfterSeconds: number }
+  /** A subscription limit through a gateway: an HTTP 500 whose error text, not its status, says the limit is used up. */
+  | { readonly type: "limit-500" }
   | { readonly type: "tool"; readonly name: string; readonly args: Record<string, unknown> };
 
 /** Decides the reply to one request; `previous` holds the earlier requests for the same model. */
@@ -72,6 +74,9 @@ function sse(model: string, chunks: readonly object[]): Response {
   return new Response(`${lines.join("")}data: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
 }
 
+const CLAUDE_LIMIT =
+  "litellm.InternalServerError: AnthropicException - Claude Code returned an error result: You've reached your Fable limit. Switch to another model, or manage usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, to continue.. Handle with `litellm.InternalServerError`.\nLiteLLM: model group 'claude-fable-5-2' failed with the error above. No fallback was attempted.";
+
 const USAGE = { usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } };
 
 function respond(reply: Reply, model: string): Response {
@@ -81,6 +86,8 @@ function respond(reply: Reply, model: string): Response {
         { error: { message: "You exceeded your current quota, please check your plan and billing details.", type: "insufficient_quota", code: "insufficient_quota" } },
         { status: 429 },
       );
+    case "limit-500":
+      return Response.json({ error: { message: CLAUDE_LIMIT, type: "internal_server_error", code: "500" } }, { status: 500 });
     case "rate-limit":
       return Response.json(
         { error: { message: "Rate limit reached for requests. Please try again shortly.", type: "rate_limit_error", code: "rate_limit_exceeded" } },

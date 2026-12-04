@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { createFallbackGate, createFallbackState, isQuotaError, type FallbackState, type ResolveEvent, type RetryEvent } from "../../src/hooks/fallback.js";
+import { createFallbackGate, createFallbackState, isQuotaError, QUOTA_PATTERNS, type FallbackState, type ResolveEvent, type RetryEvent } from "../../src/hooks/fallback.js";
 import { resolveConfig } from "../../src/lib/config.js";
 
 const SOL = "litellm/chatgpt/gpt-6.1-sol";
@@ -130,26 +130,69 @@ test("the chain followed belongs to the session's agent, so another agent's requ
 // Hard part 3: an ordinary rate limit is left to OpenCode.
 test("a rate limit that says when to retry does not trigger a fallback", () => {
   const { gate, state } = harness();
-  const limited = request(gate, sol, { type: "provider.rate-limit", status: 429, retryAfterMs: 20_000 });
+  const limited = request(gate, sol, { type: "provider.rate-limit", message: "slow down", status: 429, retryAfterMs: 20_000 });
   expect(limited.retried).toBeUndefined();
   expect(limited.decision).toEqual({ retry: false });
   expect(state.exhausted.size).toBe(0);
   expect(request(gate, sol).model).toEqual(sol);
 
-  const proposed = retryEvent(sol, { type: "provider.rate-limit", status: 429, retryAfterMs: 5_000 }, { decision: { retry: true, delay: 5_000 } });
+  const proposed = retryEvent(sol, { type: "provider.rate-limit", message: "slow down", status: 429, retryAfterMs: 5_000 }, { decision: { retry: true, delay: 5_000 } });
   expect(gate.onRetry(proposed)).toBeUndefined();
   expect(proposed.decision).toEqual({ retry: true, delay: 5_000 });
 
-  expect(gate.onRetry(retryEvent(sol, { type: "provider.internal", status: 500 }))).toBeUndefined();
+  expect(gate.onRetry(retryEvent(sol, { type: "provider.internal", message: "Internal Server Error", status: 500 }))).toBeUndefined();
   expect(state.exhausted.size).toBe(0);
 });
 
+const CLAUDE_LIMIT =
+  "litellm.InternalServerError: AnthropicException - Claude Code returned an error result: You've reached your Fable limit. Switch to another model, or manage usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, to continue.. Handle with `litellm.InternalServerError`.\nLiteLLM: model group 'claude-fable-5-2' failed with the error above. No fallback was attempted.";
+
 test("quota errors are recognised by type, or by a 429 with no retry time", () => {
-  expect(isQuotaError({ type: "provider.quota" })).toBe(true);
-  expect(isQuotaError({ type: "provider.chatgpt-limit", status: 429 })).toBe(true);
-  expect(isQuotaError({ type: "provider.rate-limit", status: 429, retryAfterMs: 1_000 })).toBe(false);
-  expect(isQuotaError({ type: "provider.rate-limit" })).toBe(false);
-  expect(isQuotaError({ type: "provider.auth", status: 401 })).toBe(false);
+  expect(isQuotaError({ type: "provider.quota", message: "" })).toBe(true);
+  expect(isQuotaError({ type: "provider.chatgpt-limit", message: "", status: 429 })).toBe(true);
+  expect(isQuotaError({ type: "provider.rate-limit", message: "", status: 429, retryAfterMs: 1_000 })).toBe(false);
+  expect(isQuotaError({ type: "provider.rate-limit", message: "" })).toBe(false);
+  expect(isQuotaError({ type: "provider.auth", message: "", status: 401 })).toBe(false);
+});
+
+test("a usage limit reported as a server error is a quota error, from the message or the response body", () => {
+  expect(isQuotaError({ type: "provider.server", message: CLAUDE_LIMIT, status: 500 })).toBe(true);
+  expect(isQuotaError({ type: "provider.server", message: "Internal Server Error", status: 500, response: { body: CLAUDE_LIMIT } })).toBe(true);
+  for (const text of ["You've reached your usage limit", "usage limit hit", "insufficient_quota", "Quota exceeded", "quota exhausted", "You exceeded your current quota", "out of credits", "out of quota", "buy usage credits"]) {
+    expect(isQuotaError({ type: "provider", message: text })).toBe(true);
+  }
+  for (const text of ["Internal Server Error", "overloaded", "Overloaded_error: try again", "connection reset"]) {
+    expect(isQuotaError({ type: "provider.server", message: text, status: 500, response: { body: text } })).toBe(false);
+  }
+  expect(isQuotaError({ type: "provider.server", message: CLAUDE_LIMIT, status: 500, retryAfterMs: 5_000 })).toBe(false);
+  for (const pattern of QUOTA_PATTERNS) expect(pattern.flags).toContain("i");
+});
+
+test("a usage limit reported as a 500 retries on the next model at once", () => {
+  for (const error of [
+    { type: "provider.server", message: CLAUDE_LIMIT, status: 500 },
+    { type: "provider.server", message: "Internal Server Error", status: 500, response: { body: CLAUDE_LIMIT } },
+  ]) {
+    const { gate, state } = harness();
+    const first = request(gate, sol, error);
+    expect(first.decision).toEqual({ retry: true, delay: 0 });
+    expect(state.exhausted.has(SOL)).toBe(true);
+    expect(request(gate, sol).model).toEqual(opus);
+  }
+});
+
+test("an overloaded or plain server error, or a limit with a retry time, does not fall back", () => {
+  for (const error of [
+    { type: "provider.server", message: "Overloaded", status: 500 },
+    { type: "provider.server", message: "Internal Server Error", status: 500 },
+    { type: "provider.server", message: CLAUDE_LIMIT, status: 500, retryAfterMs: 5_000 },
+  ]) {
+    const { gate, state } = harness();
+    const attempt = request(gate, sol, error);
+    expect(attempt.decision).toEqual({ retry: false });
+    expect(state.exhausted.size).toBe(0);
+    expect(request(gate, sol).model).toEqual(sol);
+  }
 });
 
 // Hard part 4: once the cooldown is over the requested model is used again.

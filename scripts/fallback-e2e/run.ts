@@ -61,7 +61,7 @@ function writeProject(fake: FakeProvider): void {
         models: {
           primary: { variants: variants("high") },
           fb1: { variants: variants("max", "low") },
-          ...plain(["fb2", "walk", "w1", "w2", "limited", "fb3", "sub", "subfb", "tq", "tqfb", "cap", ...capModels]),
+          ...plain(["fb2", "walk", "w1", "w2", "limited", "fb3", "sub", "subfb", "tq", "tqfb", "cap", "lim", "limfb", ...capModels]),
         },
       },
     },
@@ -75,6 +75,7 @@ function writeProject(fake: FakeProvider): void {
         "fake/limited": ["fake/fb3"],
         "fake/sub": ["fake/subfb"],
         "fake/tq": ["fake/tqfb"],
+        "fake/lim": ["fake/limfb"],
         "fake/cap": capModels.map((id) => `fake/${id}`),
       },
       cooldownMs: COOLDOWN_MS,
@@ -252,7 +253,7 @@ async function scenarios(api: ReturnType<typeof client>, fake: FakeProvider): Pr
   const where = `location[directory]=${encodeURIComponent(PROJECT)}`;
   const config = JSON.stringify(await api.api<unknown>("GET", `/api/config?${where}`));
   // The user's global config loads other plugins and providers; none of them may appear here.
-  const foreign = ["litellm", "langfuse", "meridian", "mission-control", "ollama", `"${resolve(ROOT, "..", "opencode-foreman")}"`].filter((name) => config.includes(name));
+  const foreign = ["litellm", "langfuse", "meridian", "mission-control", "ollama", `"${resolve(ROOT, "..", "opencode-foreman")}"`].filter((name) => name !== `"${ROOT}"`).filter((name) => config.includes(name));
   check("isolation", "resolved config has this checkout's plugin and nothing from the user's global config", config.includes(`"${ROOT}"`) && foreign.length === 0, foreign.length > 0 ? `found ${foreign.join(", ")}` : "plugins and providers are the project's only");
 
   const primary = { providerID: "fake", id: "primary", variant: "high" };
@@ -369,6 +370,16 @@ async function scenarios(api: ReturnType<typeof client>, fake: FakeProvider): Pr
   check("h title (quota during turn)", "the title request is made once and not retried by opencode", describe(tqTitles) === "tq:429", describe(tqTitles));
   check("h title (quota during turn)", "only the main request reached the retry hook", tqLog.filter((entry) => entry.action === "retry").length === 1, tqLog.map((entry) => `${entry.action}(${entry.detail})`).join(" "));
   notes.push(`title (quota during the first turn): title ${describe(tqTitles)} with no retry, main ${describe(main(turnTq.requests))}; session title ${JSON.stringify((await api.session(tq)).title)}`);
+
+  // i. A subscription limit that arrives as an HTTP 500 with the limit text falls back within one request.
+  fake.script("lim", always({ type: "limit-500" }));
+  const lim = await api.create({ providerID: "fake", id: "lim" }, "scenario i");
+  const turnLim = await api.turn(lim, "limit as a server error");
+  check("i limit as 500", "lim 500, then limfb serves the same request", describe(main(turnLim.requests)) === "lim:500 limfb:200", describe(main(turnLim.requests)));
+  check("i limit as 500", "reply comes from limfb", turnLim.reply === "served-by:limfb", turnLim.reply);
+  const logLim = await settledDecisions(lim, 2);
+  check("i limit as 500", "decision log: retry, then fallback", logLim.map((entry) => entry.action).join(",") === "retry,fallback", logLim.map((entry) => `${entry.action}(${entry.reason}: ${entry.detail})`).join(" "));
+  notes.push(`limit as 500: opencode classified it as "${logLim[0]?.reason ?? "?"}" (error type and status)`);
 
   // Retry cap: an always-429 chain longer than opencode's limit.
   fake.script("cap", always({ type: "quota" }));

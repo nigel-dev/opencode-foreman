@@ -21,7 +21,13 @@ export interface RetryEvent {
   readonly sessionID: string;
   readonly agent: string;
   readonly model: EventModel;
-  readonly error: { readonly type: string; readonly status?: number | undefined; readonly retryAfterMs?: number | undefined };
+  readonly error: {
+    readonly type: string;
+    readonly message: string;
+    readonly status?: number | undefined;
+    readonly response?: { readonly body: string } | undefined;
+    readonly retryAfterMs?: number | undefined;
+  };
   readonly attempt: number;
   decision: { retry: false } | { retry: true; delay: number };
 }
@@ -93,12 +99,29 @@ function servedKey(sessionID: string, agent: string): string {
 }
 
 /**
+ * Wording that says a usage limit or quota is used up, matched against an error's message and response body.
+ * Some gateways report a used-up subscription as a retryable server error, so only the text tells.
+ */
+export const QUOTA_PATTERNS: readonly RegExp[] = [
+  /reached your .* limit/i,
+  /usage limit/i,
+  /insufficient_quota/i,
+  /quota.*(exceeded|exhausted)|(exceeded|exhausted).*quota/i,
+  /out of (credits|quota)/i,
+  /usage credits/i,
+];
+
+/**
  * Out of quota, as opposed to briefly rate limited. A rate limit that says when to try again is left to
- * OpenCode's own backoff; a 429 that does not is treated as a used-up quota.
+ * OpenCode's own backoff; a 429 that does not, or an error whose text reports a used-up limit, is treated
+ * as a used-up quota.
  */
 export function isQuotaError(error: RetryEvent["error"]): boolean {
   if (error.type === "provider.quota") return true;
-  return error.status === 429 && error.retryAfterMs === undefined;
+  if (error.retryAfterMs !== undefined) return false;
+  if (error.status === 429) return true;
+  const texts = [error.message, error.response?.body];
+  return texts.some((text) => text !== undefined && QUOTA_PATTERNS.some((pattern) => pattern.test(text)));
 }
 
 export function createFallbackGate(deps: FallbackGateDeps): FallbackGate {
