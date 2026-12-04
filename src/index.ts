@@ -1,5 +1,6 @@
 import type { Plugin } from "@opencode/plugin";
-import { applyAgents, assignedModels, type AgentEditor } from "./agents/register.js";
+import { applyAgents, assignedModels, describeAgents, type AgentEditor } from "./agents/register.js";
+import { createFallbackState } from "./hooks/fallback.js";
 import { RepeatedCallError } from "./hooks/loop.js";
 import { resolveConfig } from "./lib/config.js";
 import { configDirectories, loadConfigSources } from "./lib/files.js";
@@ -13,7 +14,7 @@ import { createSessionLookup } from "./lib/sessions.js";
 import { createSessionState } from "./lib/state.js";
 import { withTrace } from "./lib/trace.js";
 import { watchConfig } from "./lib/watch.js";
-import { foremanRpc, parseDecision, type Decision, type Gate, type Health, type RunningCheck, type Status } from "./rpc.js";
+import { foremanRpc, parseDecision, NO_FALLBACK, type Decision, type Gate, type Health, type RunningCheck, type Status } from "./rpc.js";
 import { buildRuntime, type Runtime } from "./runtime.js";
 
 const MODEL_CHECK_DELAY_MS = 5_000;
@@ -89,6 +90,7 @@ export default {
             intent: runtime.intentGate !== undefined,
             approval: runtime.approvalGate !== undefined,
             loop: runtime.loopGuard !== undefined,
+            fallback: runtime.fallbackGate !== undefined,
           },
           decisionModel: runtime.decisionModel,
           configFiles,
@@ -97,6 +99,10 @@ export default {
           health: runtime.decisionModel ? health : { state: "off" },
           paused: sessionID ? (await state.read(sessionID)).paused === true : false,
           check: (sessionID && checks.get(sessionID)) || null,
+          models: {
+            agents: describeAgents(config.agents).map(({ model, ...agent }) => ({ ...agent, ...(model ? { model: formatModel(model) } : {}) })),
+            fallback: runtime.fallbackGate?.snapshot() ?? NO_FALLBACK,
+          },
         };
       },
       cancelCheck: async (input) => {
@@ -113,6 +119,7 @@ export default {
       remove: (key) => ctx.storage.remove(key),
     });
     const loopHistories = createLoopHistories();
+    const fallbackState = createFallbackState();
     const storedPlans = createPlanStore({
       get: (key) => ctx.storage.get(key),
       set: (key, value) => ctx.storage.set(key, value),
@@ -140,6 +147,7 @@ export default {
         plans,
         state,
         loopHistories,
+        fallbackState,
         fallbackDirectory: directory,
         nudge: (description) => async (sessionID, text) => {
           await ctx.session.synthetic({ sessionID, text, description });
@@ -209,7 +217,7 @@ export default {
       }
     }
     if (!runtime.decisionModel) {
-      console.warn("[foreman] No decision-model API key (jev.apiKey or FOREMAN_JEV_API_KEY); only the loop guard, commands, and plan tracking are active.");
+      console.warn("[foreman] No decision-model API key (jev.apiKey or FOREMAN_JEV_API_KEY); only the loop guard, model fallback, commands, and plan tracking are active.");
     }
 
     /** Keeps a decision for the status view, writes it to the log, and tells the TUI. */
@@ -255,7 +263,8 @@ export default {
     const scheduleModelCheck = () => {
       clearTimeout(modelCheck);
       const assigned = assignedModels(runtime.config.agents);
-      if (assigned.size === 0) return;
+      const fallbacks = Object.entries(runtime.config.fallback.chains);
+      if (assigned.size === 0 && fallbacks.length === 0) return;
       // Providers can finish registering models after plugin setup, so the check waits and only warns.
       modelCheck = setTimeout(() => {
         void ctx.model
@@ -266,6 +275,12 @@ export default {
             for (const [agent, model] of assigned) {
               const key = formatModel(model);
               if (!available.has(key)) console.warn(`[foreman] Agent "${agent}" is set to ${key}, which is not in the model catalog.`);
+            }
+            for (const [requested, chain] of fallbacks) {
+              for (const model of chain) {
+                const key = formatModel(model);
+                if (!available.has(key)) console.warn(`[foreman] The fallback ${key} for ${requested} is not in the model catalog.`);
+              }
             }
           })
           .catch((error: unknown) => report("model check", error));
@@ -332,6 +347,17 @@ export default {
           }
         })
         .catch((error: unknown) => report("intent gate", error));
+    });
+
+    // Not scoped to a provider: chains are keyed by model, and each stays within its own provider.
+    await ctx.session.hook("experimental.model.resolve", (event) => {
+      const notice = runtime.fallbackGate?.onResolve(event);
+      if (notice) record("fallback", event.sessionID, notice);
+    });
+
+    await ctx.session.hook("retry", (event) => {
+      const notice = runtime.fallbackGate?.onRetry(event);
+      if (notice) record("fallback", event.sessionID, notice);
     });
 
     await ctx.permission.hook("evaluate", async (event) => {

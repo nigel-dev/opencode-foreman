@@ -58,21 +58,50 @@ function resolveAliases(config: AgentsConfig): ResolvedAlias[] {
   return resolved;
 }
 
+/** One agent as this config sets it up, for the status view. */
+export interface AgentAssignment {
+  readonly id: string;
+  readonly name: string;
+  /** Absent for an agent that is not bundled: OpenCode or the user's own config decides its mode. */
+  readonly mode?: AgentDefinition["mode"];
+  readonly tier?: Tier;
+  /** Absent when the agent is left on OpenCode's default or the session's model. */
+  readonly model?: ModelRef;
+  /** Where the model comes from: a per-agent override beats the tier's model. */
+  readonly source: "tier" | "override" | "inherited";
+  /** Set on an alias: the bundled agent it mirrors. */
+  readonly aliasOf?: string;
+}
+
+/**
+ * Every agent the config registers or gives a model to, in roster order, without the disabled ones.
+ * An agent that is not bundled is listed whether or not it exists; registration skips the ones that do not.
+ */
+export function describeAgents(config: AgentsConfig): readonly AgentAssignment[] {
+  const agents: AgentAssignment[] = [];
+  const seen = new Set<string>();
+  const add = (agent: Omit<AgentAssignment, "model" | "source">, owner: string, tier: Tier | undefined) => {
+    const model = modelFor(owner, tier, config);
+    const source = config.overrides[owner]?.model ? "override" : model ? "tier" : "inherited";
+    seen.add(agent.id);
+    agents.push({ ...agent, ...(model ? { model } : {}), source });
+  };
+  const disabled = (id: string) => config.overrides[id]?.disabled === true;
+
+  if (config.bundled) {
+    for (const { id, name, mode, tier } of ROSTER) if (!disabled(id)) add({ id, name, mode, tier }, id, tier);
+  }
+  // An alias takes its model from its target, so the target's override and tier are the ones that count.
+  for (const { id, target } of resolveAliases(config)) add({ id, name: target.name, mode: target.mode, tier: target.tier, aliasOf: target.id }, target.id, target.tier);
+  for (const [id, tier] of Object.entries(BUILTIN_TIERS)) if (!seen.has(id) && !disabled(id)) add({ id, name: id, tier }, id, tier);
+  // Any other agent only appears when an override gives it a model; it has no tier.
+  for (const id of Object.keys(config.overrides)) if (!seen.has(id) && !disabled(id) && config.overrides[id]?.model) add({ id, name: id }, id, undefined);
+  return agents;
+}
+
 /** Every agent that will be given an explicit model, for reporting and availability checks. */
 export function assignedModels(config: AgentsConfig): ReadonlyMap<string, ModelRef> {
-  const assigned = new Map<string, ModelRef>();
-  const aliases = resolveAliases(config);
-  const aliasIds = new Set(aliases.map((alias) => alias.id));
-  const consider = (id: string, tier: Tier | undefined) => {
-    if (aliasIds.has(id) || config.overrides[id]?.disabled) return;
-    const model = modelFor(id, tier, config);
-    if (model) assigned.set(id, model);
-  };
-  if (config.bundled) for (const agent of ROSTER) consider(agent.id, agent.tier);
-  for (const alias of aliases) if (alias.model) assigned.set(alias.id, alias.model);
-  for (const [id, tier] of Object.entries(BUILTIN_TIERS)) consider(id, tier);
-  for (const id of Object.keys(config.overrides)) if (!assigned.has(id)) consider(id, undefined);
-  return assigned;
+  return new Map(describeAgents(config).flatMap((agent) => (agent.model ? [[agent.id, agent.model] as const] : [])));
 }
 
 /**

@@ -33,6 +33,15 @@
   // in <project>/.opencode/foreman.jsonc. A failure is sent back to the agent with its output.
   // "doneGate": { "checks": ["bun run typecheck", "bun test"] },
 
+  // Models to retry a request on, in order, when its model runs out of quota. Keys are "provider/model";
+  // entries may add "#variant", and without one the model's default variant is used (the request's own
+  // variant is never carried over). Every fallback must be from the same provider as its key.
+  // A model that ran out is passed over for cooldownMs (default 30 minutes).
+  // "fallback": {
+  //   "chains": { "litellm/chatgpt/gpt-6.1-sol": ["litellm/claude-opus-5-5#high", "litellm/claude-haiku-5-5"] },
+  //   "cooldownMs": 1800000,
+  // },
+
   // Set to false to skip the bundled agents and use only the gates and model assignment.
   "bundledAgents": true,
 }

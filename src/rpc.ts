@@ -2,7 +2,7 @@ import { Rpc } from "@opencode/plugin/rpc";
 
 // Contract shared by the server part and the TUI part. It may only import `@opencode/plugin/rpc`.
 
-export const GATES = ["done", "report", "intent", "approval", "loop"] as const;
+export const GATES = ["done", "report", "intent", "approval", "loop", "fallback"] as const;
 export type Gate = (typeof GATES)[number];
 
 /** One thing a gate or guard decided. Carries no prompt or message text. */
@@ -41,12 +41,64 @@ export interface RunningCheck {
   readonly startedAt: number;
 }
 
+export const AGENT_MODES = ["primary", "subagent", "all"] as const;
+export const MODEL_SOURCES = ["tier", "override", "inherited"] as const;
+
+/** One agent as Foreman configures it. Models are written `provider/model` or `provider/model#variant`. */
+export interface AgentModelInfo {
+  readonly id: string;
+  readonly name: string;
+  /** Absent for an agent Foreman does not register and only gives a model to; OpenCode decides its mode. */
+  readonly mode?: (typeof AGENT_MODES)[number];
+  readonly tier?: string;
+  /** Absent when the agent inherits OpenCode's default or the session's model. */
+  readonly model?: string;
+  /** Where the model comes from: the agent's tier, a per-agent override, or nowhere in the Foreman config. */
+  readonly source: (typeof MODEL_SOURCES)[number];
+  /** Set on a hidden alias: the bundled agent it mirrors. */
+  readonly aliasOf?: string;
+}
+
+export interface FallbackChainStatus {
+  /** The requested model, as `provider/model`. */
+  readonly primary: string;
+  /** In the order they are tried, each with the variant it is pinned to, if any. */
+  readonly fallbacks: readonly string[];
+  /** The model a request for the primary went to when the status was read; null when the whole chain is out of quota. */
+  readonly serving: string | null;
+}
+
+/** A model that ran out of quota and is still being passed over. */
+export interface ExhaustedModel {
+  /** As `provider/model`: quota runs out per model, whatever the variant. */
+  readonly model: string;
+  readonly since: number;
+  /** When its cooldown ends and it is tried again. */
+  readonly until: number;
+}
+
+/** Empty when the fallback gate is off. */
+export interface FallbackStatus {
+  readonly cooldownMs: number;
+  readonly chains: readonly FallbackChainStatus[];
+  readonly exhausted: readonly ExhaustedModel[];
+}
+
+/** Which model each agent is configured with, and the state of the fallback chains. The same for every session. */
+export interface ModelsStatus {
+  /** Every agent Foreman registers or gives a model to, without the disabled ones. */
+  readonly agents: readonly AgentModelInfo[];
+  readonly fallback: FallbackStatus;
+}
+
+export const NO_FALLBACK: FallbackStatus = { cooldownMs: 0, chains: [], exhausted: [] };
+
 export interface Status {
   readonly plan: PlanStatus | null;
   /** Most recent first. */
   readonly decisions: readonly Decision[];
   readonly gates: Readonly<Record<Gate, boolean>>;
-  /** Whether a decision-model key is configured; without one only the loop guard runs. */
+  /** Whether a decision-model key is configured; without one only the loop guard and model fallback run. */
   readonly decisionModel: boolean;
   readonly configFiles: readonly string[];
   readonly logFile: string | null;
@@ -55,6 +107,7 @@ export interface Status {
   /** Supervision is paused for this session. */
   readonly paused: boolean;
   readonly check: RunningCheck | null;
+  readonly models: ModelsStatus;
 }
 
 const decision = {
@@ -156,6 +209,52 @@ function parseCheck(value: unknown): RunningCheck | null {
   return { command, index, total, startedAt };
 }
 
+function parseAgent(value: unknown): AgentModelInfo | undefined {
+  if (!isRecord(value)) return undefined;
+  const { id, name, mode, tier, model, source, aliasOf } = value;
+  if (typeof id !== "string" || typeof name !== "string") return undefined;
+  const knownMode = AGENT_MODES.find((item) => item === mode);
+  return {
+    id,
+    name,
+    ...(knownMode ? { mode: knownMode } : {}),
+    ...(typeof tier === "string" ? { tier } : {}),
+    ...(typeof model === "string" ? { model } : {}),
+    source: MODEL_SOURCES.find((item) => item === source) ?? "inherited",
+    ...(typeof aliasOf === "string" ? { aliasOf } : {}),
+  };
+}
+
+function parseChain(value: unknown): FallbackChainStatus | undefined {
+  if (!isRecord(value) || typeof value.primary !== "string" || !Array.isArray(value.fallbacks)) return undefined;
+  return {
+    primary: value.primary,
+    fallbacks: value.fallbacks.filter((model): model is string => typeof model === "string"),
+    serving: typeof value.serving === "string" ? value.serving : null,
+  };
+}
+
+function parseExhausted(value: unknown): ExhaustedModel | undefined {
+  if (!isRecord(value)) return undefined;
+  const { model, since, until } = value;
+  if (typeof model !== "string" || typeof since !== "number" || typeof until !== "number") return undefined;
+  return { model, since, until };
+}
+
+/** A server from before the models section sends none, which reads as no agents and no chains. */
+function parseModels(value: unknown): ModelsStatus {
+  const models = isRecord(value) ? value : {};
+  const fallback = isRecord(models.fallback) ? models.fallback : {};
+  return {
+    agents: Array.isArray(models.agents) ? models.agents.flatMap((agent) => parseAgent(agent) ?? []) : [],
+    fallback: {
+      cooldownMs: typeof fallback.cooldownMs === "number" ? fallback.cooldownMs : 0,
+      chains: Array.isArray(fallback.chains) ? fallback.chains.flatMap((chain) => parseChain(chain) ?? []) : [],
+      exhausted: Array.isArray(fallback.exhausted) ? fallback.exhausted.flatMap((entry) => parseExhausted(entry) ?? []) : [],
+    },
+  };
+}
+
 /** JSON Schema values arrive untyped, so the TUI narrows the status before rendering it. */
 export function parseStatus(value: unknown): Status | undefined {
   if (!isRecord(value) || !Array.isArray(value.decisions) || !isRecord(value.gates)) return undefined;
@@ -176,5 +275,6 @@ export function parseStatus(value: unknown): Status | undefined {
     health: parseHealth(value.health),
     paused: value.paused === true,
     check: parseCheck(value.check),
+    models: parseModels(value.models),
   };
 }

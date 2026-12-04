@@ -1,6 +1,7 @@
 import { createCommands, type CommandDefinition, type CommandDeps } from "./commands.js";
 import { createApprovalGate, type ApprovalRecord, type EvaluateEvent, type Outcome } from "./hooks/approval.js";
 import { createDoneGate, type IdleEvent, type Verdict } from "./hooks/done.js";
+import { createFallbackGate, type FallbackGate, type FallbackState } from "./hooks/fallback.js";
 import { createIntentGate, type IntentGate } from "./hooks/intent.js";
 import { createLoopGuard, type LoopGuard, type LoopHistories } from "./hooks/loop.js";
 import { createReportGate, type ReportVerdict } from "./hooks/report.js";
@@ -14,7 +15,8 @@ import type { SessionState } from "./lib/state.js";
 import { traced } from "./lib/trace.js";
 
 /**
- * What outlives a config change: per-session supervision state, loop histories, and the host callbacks.
+ * What outlives a config change: per-session supervision state, loop histories, which models are out of
+ * quota, and the host callbacks.
  * Only the gates built from the config are replaced.
  */
 export interface RuntimeDeps extends Omit<CommandDeps, "available" | "plans" | "lookup"> {
@@ -23,6 +25,7 @@ export interface RuntimeDeps extends Omit<CommandDeps, "available" | "plans" | "
   readonly plans: PlanStore;
   readonly state: SessionState;
   readonly loopHistories: LoopHistories;
+  readonly fallbackState: FallbackState;
   readonly nudge: (description: string) => (sessionID: string, text: string) => Promise<void>;
   readonly audit: (record: ApprovalRecord) => Promise<void>;
   readonly onDecisionModel: (outcome: JevOutcome) => void;
@@ -40,6 +43,8 @@ export interface Runtime {
   readonly reportGate: ((event: IdleEvent, operation: Operation) => Promise<ReportVerdict>) | undefined;
   readonly intentGate: IntentGate | undefined;
   readonly approvalGate: ((event: EvaluateEvent) => Promise<Outcome>) | undefined;
+  /** Uses no decision model, so it runs whether or not one is configured. */
+  readonly fallbackGate: FallbackGate | undefined;
 }
 
 export function buildRuntime(config: ForemanConfig, deps: RuntimeDeps): Runtime {
@@ -85,5 +90,6 @@ export function buildRuntime(config: ForemanConfig, deps: RuntimeDeps): Runtime 
         ? createIntentGate({ config: config.intentGate, decider, isRoot: async (sessionID) => (await lookup(sessionID)).kind === "root" })
         : undefined,
     approvalGate: decider && config.approval.enabled ? createApprovalGate({ config: config.approval, decider, audit: deps.audit }) : undefined,
+    fallbackGate: Object.keys(config.fallback.chains).length > 0 ? createFallbackGate({ config: config.fallback, state: deps.fallbackState }) : undefined,
   };
 }

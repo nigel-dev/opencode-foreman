@@ -1,11 +1,13 @@
 import { Plugin as Tui } from "@opencode/plugin/tui";
-import { Show, createEffect, createSignal, type Accessor } from "solid-js";
-import { foremanRpc, parseDecision, parseHealth, parseStatus, type Status } from "./rpc.js";
+import { Index, Show, createEffect, createMemo, createSignal, type Accessor } from "solid-js";
+import { foremanRpc, parseDecision, parseHealth, parseStatus, type ModelsStatus, type Status } from "./rpc.js";
 import { checkText, decisionToast, describeDecision, gateLabel, planSummary, progressBar, statusReport, type AgentModel } from "./tui/format.js";
+import { SIDEBAR_WIDTH, modelsPanel, type LineTone, type PanelLine } from "./tui/models.js";
 import { createVariantSync } from "./tui/variant-sync.js";
 
 const COMMAND = "foreman.status";
 const CANCEL_COMMAND = "foreman.cancel-check";
+const MODELS_COMMAND = "foreman.models";
 
 export default Tui.define({
   id: "foreman-tui",
@@ -56,6 +58,8 @@ export default Tui.define({
         const decision = parseDecision(event.data);
         if (!decision) return;
         refreshKnown(decision.sessionID);
+        // Quota runs out for the whole project, so a fallback in any session changes what the models panel shows.
+        if (decision.gate === "fallback") void loadSettings();
         const toast = decisionToast(decision);
         if (toast) context.ui.toast.show({ ...toast, sessionID: decision.sessionID });
       }),
@@ -105,9 +109,14 @@ export default Tui.define({
     );
 
     const [syncVariants, setSyncVariants] = createSignal(false);
+    // Which model each agent has, and what the fallback chains are doing, is the same for every session.
+    const [models, setModels] = createSignal<ModelsStatus>();
+    const agentList = () => context.data.location.agent.list(context.location) as readonly AgentModel[] | undefined;
     const loadSettings = async () => {
       try {
-        setSyncVariants(parseStatus(await rpc.status({}, at()))?.syncVariants ?? false);
+        const status = parseStatus(await rpc.status({}, at()));
+        setSyncVariants(status?.syncVariants ?? false);
+        if (status) setModels(status.models);
         await context.data.location.agent.sync(context.location);
       } catch {
         // Without the server part there is nothing to sync to.
@@ -124,7 +133,7 @@ export default Tui.define({
       const sync = createVariantSync();
       createEffect(() => {
         const current = context.ui.model.current();
-        const agents = context.data.location.agent.list(context.location) as readonly AgentModel[] | undefined;
+        const agents = agentList();
         const route = context.ui.router.current();
         const sessionAgent = route.type === "session" ? context.data.session.get(route.sessionID)?.agent : undefined;
         const wanted = sync(syncVariants(), current, agents, sessionAgent);
@@ -194,9 +203,78 @@ export default Tui.define({
       );
     };
 
+    // Durable, so the models panel is still the way it was left after a restart.
+    const [panel, setPanel] = context.storage.store("models-panel", { initial: { open: false } });
+
+    const toneColor = (tone: LineTone) =>
+      tone === "warning" ? context.theme.text.feedback.warning.base : tone === "muted" ? context.theme.text.muted : context.theme.text.base;
+
+    // Each line is already fitted to the sidebar's width; `truncate` only covers a width not measured yet.
+    const ModelLine = (props: { line: PanelLine }) => (
+      <text fg={toneColor(props.line.nameTone)} wrapMode="none" truncate>
+        {props.line.name}
+        <span style={{ fg: toneColor(props.line.noteTone) }}>{props.line.note}</span>
+        {props.line.gap}
+        <span style={{ fg: toneColor(props.line.valueTone) }}>{props.line.value}</span>
+      </text>
+    );
+
+    const ModelGroup = (props: { title: string; lines: readonly PanelLine[]; apart?: boolean }) => (
+      <Show when={props.lines.length > 0}>
+        <text fg={context.theme.text.muted} marginTop={props.apart ? 1 : 0}>
+          {props.title}
+        </text>
+        <Index each={props.lines}>{(line) => <ModelLine line={line()} />}</Index>
+      </Show>
+    );
+
+    const Models = () => {
+      const [width, setWidth] = createSignal(SIDEBAR_WIDTH);
+      // A cooldown ends without an event, so the clock is read while a model is out of quota, and only
+      // then. Lines are compared as text, so a tick that changes none of them redraws nothing.
+      const view = createMemo(
+        () => {
+          const current = models();
+          if (!panel.open || !current) return undefined;
+          return modelsPanel(current, agentList(), current.fallback.exhausted.length > 0 ? now() : 0, width());
+        },
+        undefined,
+        { equals: (before, after) => JSON.stringify(before) === JSON.stringify(after) },
+      );
+      return (
+        <Show when={panel.open}>
+          <box
+            flexDirection="column"
+            onMouseUp={() => context.keymap.dispatch(COMMAND)}
+            onSizeChange={function () {
+              if (this.width > 0) setWidth(this.width);
+            }}
+          >
+            <text fg={context.theme.text.base}>
+              <b>Models</b>
+            </text>
+            <Show when={view()} fallback={<text fg={context.theme.text.muted}>The Foreman server plugin has not answered yet.</text>}>
+              {(shown) => (
+                <>
+                  <ModelGroup title="Primary" lines={shown().primary} />
+                  <ModelGroup title="Subagents" lines={shown().subagents} />
+                  {/* Chain lines look like agent lines, so a blank line sets them apart. */}
+                  <ModelGroup title="Fallback" lines={shown().fallback} apart />
+                  <Show when={shown().primary.length + shown().subagents.length + shown().fallback.length === 0}>
+                    <text fg={context.theme.text.muted}>No agents to list.</text>
+                  </Show>
+                </>
+              )}
+            </Show>
+          </box>
+        </Show>
+      );
+    };
+
     cleanups.push(
       context.ui.slot({ append: "prompt.footer.status", render: (input) => <Footer sessionID={() => input.sessionID} /> }),
       context.ui.slot({ append: "sidebar.content", render: (input) => <Sidebar sessionID={() => input.sessionID} /> }),
+      context.ui.slot({ append: "sidebar.content", render: () => <Models /> }),
     );
 
     const showStatus = async () => {
@@ -211,7 +289,24 @@ export default Tui.define({
         context.ui.toast.show({ title: "Foreman", message: "The Foreman server plugin did not answer. Check that it is loaded.", variant: "warning" });
         return;
       }
-      await context.ui.dialog.alert({ title: "Foreman", message: statusReport(status, (path) => context.ui.format.path(path)) });
+      setModels(status.models);
+      await context.ui.dialog.alert({ title: "Foreman", message: statusReport(status, (path) => context.ui.format.path(path), agentList()) });
+    };
+
+    const toggleModels = async () => {
+      try {
+        await setPanel((draft) => {
+          draft.open = !draft.open;
+        });
+      } catch {
+        context.ui.toast.show({ title: "Foreman", message: "The models panel setting could not be saved.", variant: "warning" });
+        return;
+      }
+      if (panel.open) void loadSettings();
+      // The panel lives in a session's sidebar, so anywhere else the change would otherwise go unseen.
+      if (context.ui.router.current().type !== "session") {
+        context.ui.toast.show({ title: "Foreman", message: panel.open ? "Models panel on. It shows in a session's sidebar." : "Models panel off.", variant: "info" });
+      }
     };
 
     const cancelCheck = async () => {
@@ -253,6 +348,19 @@ export default Tui.define({
           slash: { name: "foreman-cancel-check" },
           run: () => {
             void cancelCheck();
+          },
+        },
+        {
+          id: MODELS_COMMAND,
+          title: "Foreman: Toggle models panel",
+          description: "Show or hide each agent's model in the sidebar",
+          group: "Foreman",
+          // Free among OpenCode's default leader keys; `keybinds` in cli.json can change it by this command's ID.
+          bind: "<leader>o",
+          palette: true,
+          slash: { name: "foreman-models" },
+          run: () => {
+            void toggleModels();
           },
         },
       ],

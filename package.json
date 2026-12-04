@@ -31,6 +31,7 @@
     "lint": "eslint .",
     "test": "bun test",
     "smoke": "bun scripts/smoke.ts",
+    "e2e:fallback": "bun scripts/fallback-e2e/run.ts",
     "prepublishOnly": "bun run build",
     "check:pack": "./scripts/check-pack.sh"
   },

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { parseDecision, parseStatus, type Decision, type Status } from "../../src/rpc.js";
+import { NO_FALLBACK, parseDecision, parseStatus, type Decision, type Status } from "../../src/rpc.js";
 import { checkText, decisionToast, describeDecision, desiredVariant, healthText, planSummary, progressBar, statusReport } from "../../src/tui/format.js";
 
 const decision = (fields: Partial<Decision>): Decision => ({ time: 0, sessionID: "ses_1", gate: "done", action: "none", reason: "done", ...fields });
@@ -7,7 +7,7 @@ const decision = (fields: Partial<Decision>): Decision => ({ time: 0, sessionID:
 const status = (fields: Partial<Status> = {}): Status => ({
   plan: null,
   decisions: [],
-  gates: { done: true, report: true, intent: true, approval: false, loop: true },
+  gates: { done: true, report: true, intent: true, approval: false, loop: true, fallback: false },
   decisionModel: true,
   configFiles: [],
   logFile: null,
@@ -15,6 +15,7 @@ const status = (fields: Partial<Status> = {}): Status => ({
   health: { state: "ok" },
   paused: false,
   check: null,
+  models: { agents: [], fallback: NO_FALLBACK },
   ...fields,
 });
 
@@ -25,6 +26,41 @@ test("parseDecision and parseStatus accept what the server sends and reject malf
   expect(parseStatus({ gates: {} })).toBeUndefined();
   expect(parseDecision({ ...decision({}), gate: "nope" })).toBeUndefined();
   expect(parseDecision("x")).toBeUndefined();
+});
+
+test("parseStatus round-trips the models section and drops what it cannot read", () => {
+  const models: Status["models"] = {
+    agents: [
+      { id: "orchestrator", name: "Orchestrator", mode: "primary", tier: "lead", model: "litellm/chatgpt/gpt-6.1-sol#high", source: "tier" },
+      { id: "build", name: "Orchestrator", mode: "primary", tier: "lead", model: "litellm/chatgpt/gpt-6.1-sol#high", source: "tier", aliasOf: "orchestrator" },
+      { id: "worker", name: "Worker", mode: "subagent", tier: "standard", source: "inherited" },
+      { id: "scout", name: "scout", model: "litellm/claude-haiku-5-5", source: "override" },
+    ],
+    fallback: {
+      cooldownMs: 900_000,
+      chains: [
+        { primary: "litellm/chatgpt/gpt-6.1-sol", fallbacks: ["litellm/claude-opus-5-5#high", "litellm/claude-haiku-5-5"], serving: "litellm/claude-opus-5-5#high" },
+        { primary: "litellm/a", fallbacks: ["litellm/b"], serving: null },
+      ],
+      exhausted: [{ model: "litellm/chatgpt/gpt-6.1-sol", since: 1_000, until: 901_000 }],
+    },
+  };
+  expect(parseStatus(JSON.parse(JSON.stringify(status({ models }))))?.models).toEqual(models);
+
+  // A server from before the section existed, and values of the wrong shape.
+  expect(parseStatus({ decisions: [], gates: {} })?.models).toEqual({ agents: [], fallback: NO_FALLBACK });
+  const loose = parseStatus({
+    decisions: [],
+    gates: {},
+    models: {
+      agents: [{ id: "a", name: "A", mode: "sideways", source: "guess", tier: 3 }, { id: "b" }, "x"],
+      fallback: { cooldownMs: "soon", chains: [{ primary: "p/a", fallbacks: ["p/b", 4] }, { primary: 1 }], exhausted: [{ model: "p/a", since: 1 }, { model: "p/a", since: 1, until: 2 }] },
+    },
+  })?.models;
+  expect(loose).toEqual({
+    agents: [{ id: "a", name: "A", source: "inherited" }],
+    fallback: { cooldownMs: 0, chains: [{ primary: "p/a", fallbacks: ["p/b"], serving: null }], exhausted: [{ model: "p/a", since: 1, until: 2 }] },
+  });
 });
 
 test("only decisions where Foreman stepped in produce a toast", () => {
@@ -46,6 +82,28 @@ test("describeDecision covers every gate", () => {
   expect(describeDecision(decision({ gate: "intent", action: "hint", reason: "plan, large" }))).toBe("routed as plan, large");
   expect(describeDecision(decision({ gate: "approval", action: "kept", reason: "risk 0.6", detail: "git push" }))).toBe("kept the prompt for `git push`, risk 0.6");
   expect(describeDecision(decision({ gate: "report", action: "none", reason: "usable report" }))).toBe("left alone: usable report");
+  expect(describeDecision(decision({ gate: "fallback", action: "retry", reason: "provider.quota 429", detail: "p/a → p/b" }))).toBe(
+    "retried on the next model after provider.quota 429 (p/a → p/b)",
+  );
+});
+
+test("model fallback toasts a switch, a return, and a used-up chain, but not the retry before a switch", () => {
+  expect(decisionToast(decision({ gate: "fallback", action: "retry", reason: "provider.quota 429", detail: "p/a → p/b" }))).toBeUndefined();
+  expect(decisionToast(decision({ gate: "fallback", action: "fallback", reason: "out of quota", detail: "p/a → p/b" }))).toEqual({
+    title: "Foreman: model fallback",
+    message: "Out of quota, switched models (p/a → p/b)",
+    variant: "warning",
+  });
+  expect(decisionToast(decision({ gate: "fallback", action: "restored", reason: "cooldown over", detail: "p/a" }))).toEqual({
+    title: "Foreman: model fallback",
+    message: "Back on p/a after its cooldown",
+    variant: "success",
+  });
+  expect(decisionToast(decision({ gate: "fallback", action: "exhausted", reason: "provider.quota 429", detail: "p/a" }))).toEqual({
+    title: "Foreman: model fallback",
+    message: "Every model for p/a is out of quota (provider.quota 429)",
+    variant: "warning",
+  });
 });
 
 test("plan summary and progress bar reflect checkbox progress", () => {

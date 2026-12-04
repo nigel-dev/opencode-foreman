@@ -40,6 +40,12 @@ To check the gates' questions against the real decision model:
 FOREMAN_JEV_API_KEY=... bun run smoke
 ```
 
+To check model fallback end to end against a real `opencode serve` and a fake provider (needs `opencode` on `PATH`; everything it writes stays in `.e2e/`):
+
+```bash
+bun run e2e:fallback
+```
+
 ## Architecture Overview
 
 ```
@@ -63,6 +69,7 @@ src/
     approval.ts         # permission evaluate — screens and scores ask-level shell commands
     report.ts           # session experimental.idle (child sessions) — sends weak subagent reports back once
     loop.ts             # tool execute.before — blocks identical consecutive tool calls
+    fallback.ts         # session retry + experimental.model.resolve — moves requests off models that ran out of quota
   lib/                  # Shared internal logic
     config.ts           # Options and environment resolution, defaults
     files.ts            # foreman.json(c) discovery and layered merge
@@ -80,6 +87,7 @@ src/
 tests/                  # Bun test suite, mirroring src/
 scripts/
   smoke.ts              # Live scenario checks against the decision model
+  fallback-e2e/         # Model fallback end to end: fake provider and a driver for a private opencode server
 ```
 
 ### Key Design Decisions

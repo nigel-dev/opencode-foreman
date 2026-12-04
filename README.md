@@ -24,10 +24,11 @@ An [OpenCode](https://opencode.ai) V2 plugin that gives you a team of agents and
 | Loop guard | `tool` `execute.before` | Blocks a tool call once the same call, or the same cycle of up to three calls, has repeated four times in a row within one request. Uses no model. | on |
 | Intent gate | `session` `prompt` + `context` | Classifies each user request (intent, size, ambiguity) and adds an advisory routing hint to the system instructions for that turn. The stored user message is not modified. | on |
 | Approval gate | `permission` `evaluate` | Scores the risk of `ask`-level shell commands that pass a strict lexical filter, and allows the low-risk ones. | off, dry run |
+| Model fallback | `session` `retry` + `experimental.model.resolve` | When a model runs out of quota, retries the request on the next model in a chain you configure. Uses no model. | off until a chain is set |
 
-The done, report, intent, and approval gates use [TypeSafe Jev](https://docs.typesafe.ai), a model that returns probabilities for typed questions instead of text. If the model is unreachable or returns something unusable, those gates do nothing, so an outage never blocks a session. The loop guard, the commands, and plan tracking work without it.
+The done, report, intent, and approval gates use [TypeSafe Jev](https://docs.typesafe.ai), a model that returns probabilities for typed questions instead of text. If the model is unreachable or returns something unusable, those gates do nothing, so an outage never blocks a session. The loop guard, model fallback, the commands, and plan tracking work without it.
 
-Requires OpenCode 2.3.0 or newer. Two of the hooks are marked experimental by OpenCode and may change.
+Requires OpenCode 2.3.0 or newer. Some of the hooks, including `experimental.idle` and `experimental.model.resolve`, are marked experimental by OpenCode and may change.
 
 ## Install
 
@@ -155,8 +156,9 @@ The package includes a TUI part, loaded automatically with the server part:
 
 - **Footer.** `plan <name> 2/5` next to the prompt while the session has an active plan.
 - **Sidebar.** A Foreman section with the active plan, a progress bar, and the most recent gate decision.
-- **Toasts.** One when a gate steps in: a nudge to continue, a failed check, a subagent report sent back, a blocked repeat, an auto-approved command. Routine "left alone" verdicts and routing hints stay quiet.
-- **`/foreman`.** A status dialog, also in the command palette as "Foreman: Show status": the plan and its progress, which gates are on, whether the decision model is actually answering, whether supervision is paused, the last ten decisions, and the config and log files in use.
+- **Toasts.** One when a gate steps in: a nudge to continue, a failed check, a subagent report sent back, a blocked repeat, an auto-approved command, a switch to a fallback model. Routine "left alone" verdicts and routing hints stay quiet.
+- **`/foreman`.** A status dialog, also in the command palette as "Foreman: Show status": the plan and its progress, which gates are on, whether the decision model is actually answering, whether supervision is paused, each agent's model grouped by tier, the fallback chains, the last ten decisions, and the config and log files in use.
+- **`/foreman-models`.** Shows or hides a Models section in the sidebar, also in the command palette as "Foreman: Toggle models panel" and on `<leader>o` (rebind it under `foreman.models` in `cli.json`). It lists every agent with its tier and the model it will run with, primaries first, and marks agents that inherit the session's model. While a model is out of quota, its agents show the model standing in, and a Fallback part lists each chain with the time left on each cooldown and the model serving now. The setting is remembered across restarts.
 - **Check progress.** While a project check runs, the footer and sidebar show its command and elapsed time. `/foreman-cancel-check` stops it.
 - **Health.** A toast appears when the decision model stops answering, with the reason, and again when it recovers.
 
@@ -202,6 +204,38 @@ When the agent says requested work is complete, Foreman runs the commands in ord
 Pressing Stop, sending a new message, or running `/foreman-cancel-check` kills a running check together with the processes it started, and nothing is sent to the agent afterwards. A check that passes its timeout is killed the same way. A process that deliberately detaches itself into its own process group or session is not tracked and keeps running.
 
 The commands run through the shell with your permissions, each time an agent claims completion, so keep them fast and free of side effects. A project config file can set them, so treat a `.opencode/foreman.jsonc` in a repository you do not trust like any other script in it.
+
+## Model fallback
+
+When a model runs out of quota, for example a used-up subscription behind a LiteLLM proxy, Foreman retries the request on the next model you list for it, so you do not have to switch models by hand.
+
+```jsonc
+{
+  "fallback": {
+    "chains": {
+      "litellm/chatgpt/gpt-6.1-sol": ["litellm/claude-opus-5-5#high", "litellm/claude-haiku-5-5"]
+    },
+    "cooldownMs": 1800000
+  }
+}
+```
+
+- `chains` maps a model, as `provider/model`, to the models to try instead, in order. The provider is everything before the first `/`, so `litellm/chatgpt/gpt-6.1-sol` is the model `chatgpt/gpt-6.1-sol` from the provider `litellm`. A key takes no `#variant`; a fallback may, as in `litellm/claude-opus-5-5#high`.
+- Every fallback must come from the same provider as the model it stands in for, because OpenCode only lets a plugin switch a request to another model of the same provider. Fallbacks from another provider, repeats, and malformed entries are dropped with a warning in the server log. A fallback that is not in OpenCode's model catalog is reported a few seconds after startup.
+- `cooldownMs` is how long a model that ran out of quota is passed over before it is tried again. The default is 30 minutes.
+- Chains merge model by model across the config files; a model's list in the project file replaces its list in the global file.
+- With no chains, nothing happens.
+
+How it behaves:
+
+- A quota error is OpenCode's `provider.quota` error, or an HTTP 429 that does not say when to try again. A rate limit that does say when is left to OpenCode's own backoff.
+- On a quota error Foreman marks the model out of quota and, if its chain still has a model that is not, tells OpenCode to retry at once; the retry goes to that model. The session keeps the model you selected, and its messages record the model that actually answered. Later requests go straight to the fallback until the cooldown ends, and then back to the selected model.
+- A fallback that runs out too moves the request on to the next model in the same chain. Once every model in the chain is out of quota the request goes to the selected model, OpenCode reports the error, and Foreman does not retry.
+- A fallback with a `#variant` gets exactly that variant. A fallback without one gets the model's default: the request's own variant is never carried over, because OpenCode rejects a variant the fallback model does not have. A model counts once per chain, whatever the variant; a second entry for it is dropped with a warning. A pinned variant that is not in OpenCode's catalog is reported a few seconds after startup.
+- OpenCode retries a failed request at most 10 times (measured on OpenCode 2.4.2), so a chain longer than that is not walked within one request. The failure after the last retry never reaches Foreman, so the next request tries that model once more and then carries on down the chain.
+- Title and compaction requests are moved to the fallback while the selected model is out of quota. OpenCode does not retry a title request that fails, so a title that runs into a quota error is left unset; the conversation itself still falls back.
+- Which models are out of quota is kept in memory, shared by every session in the project, and kept across config changes. A plugin reload forgets it, so the first request afterwards tries the selected model again.
+- A toast says when requests move to a fallback, when the selected model is used again, and when every model in a chain is out of quota. Each step is also written to the decision log with the gate `fallback`.
 
 ## Configure the gates
 
@@ -253,7 +287,8 @@ All settings, with their defaults, as they would appear in the global `~/.config
     "dryRun": true,
     "riskThreshold": 0.2,
     "prefixes": ["git status", "git diff", "bun test"]
-  }
+  },
+  "fallback": { "chains": {}, "cooldownMs": 1800000 }
 }
 ```
 

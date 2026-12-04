@@ -1,4 +1,5 @@
 import type { Decision, Gate, Health, Status } from "../rpc.js";
+import { modelsReport } from "./models.js";
 
 export type Tone = "info" | "success" | "warning" | "error";
 
@@ -8,6 +9,7 @@ const GATE_LABEL: Readonly<Record<Gate, string>> = {
   intent: "Intent gate",
   approval: "Approval gate",
   loop: "Loop guard",
+  fallback: "Model fallback",
 };
 
 const DONE_REASON: Readonly<Record<string, string>> = {
@@ -51,6 +53,11 @@ export function describeDecision(decision: Decision): string {
       return `${decision.action === "approved" ? "approved" : decision.action === "would-approve" ? "would approve (dry run)" : "kept the prompt for"} \`${decision.detail ?? "command"}\`, ${decision.reason}`;
     case "loop":
       return `blocked a ${decision.reason}${detail}`;
+    case "fallback":
+      if (decision.action === "fallback") return `out of quota, switched models${detail}`;
+      if (decision.action === "restored") return `back on ${decision.detail ?? "the requested model"} after its cooldown`;
+      if (decision.action === "exhausted") return `every model for ${decision.detail ?? "the request"} is out of quota (${decision.reason})`;
+      return `retried on the next model after ${decision.reason}${detail}`;
   }
 }
 
@@ -69,16 +76,18 @@ export function decisionToast(decision: Decision): ToastText | undefined {
     (decision.gate === "done" && (decision.action === "continue" || decision.action === "exhausted")) ||
     (decision.gate === "report" && decision.action === "revise") ||
     (decision.gate === "loop" && decision.action === "blocked") ||
-    (decision.gate === "approval" && decision.action === "approved");
+    (decision.gate === "approval" && decision.action === "approved") ||
+    // A retry is followed by the switch it leads to, which is the one worth a toast.
+    (decision.gate === "fallback" && decision.action !== "retry");
   if (!acted) return undefined;
   const message = describeDecision(decision);
   return {
     title: `Foreman: ${gateLabel(decision.gate).toLowerCase()}`,
     message: message.charAt(0).toUpperCase() + message.slice(1),
     variant:
-      decision.gate === "approval"
+      decision.gate === "approval" || (decision.gate === "fallback" && decision.action === "restored")
         ? "success"
-        : decision.action === "exhausted" || decision.reason === "checks-failed" || decision.gate === "loop"
+        : decision.action === "exhausted" || decision.reason === "checks-failed" || decision.gate === "loop" || decision.gate === "fallback"
           ? "warning"
           : "info",
   };
@@ -108,7 +117,7 @@ export function healthText(health: Health): string {
     case "failing":
       return `not answering: ${health.detail ?? "unknown error"}${health.time ? ` at ${clock(health.time)}` : ""}. The gates that use it are doing nothing.`;
     case "off":
-      return "no key is set, so only the loop guard, commands, and plan tracking run";
+      return "no key is set, so only the loop guard, model fallback, commands, and plan tracking run";
     case "unknown":
       return "not used yet since the plugin loaded";
   }
@@ -128,8 +137,16 @@ function clock(time: number): string {
   return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 }
 
-/** The body of the `/foreman` dialog. */
-export function statusReport(status: Status, home: (path: string) => string = (path) => path): string {
+/**
+ * The body of the `/foreman` dialog. `agents` is OpenCode's own agent list, which says which model each
+ * agent will really run with; `now` decides which fallback cooldowns are still running.
+ */
+export function statusReport(
+  status: Status,
+  home: (path: string) => string = (path) => path,
+  agents?: readonly AgentModel[],
+  now: number = Date.now(),
+): string {
   const lines: string[] = [];
   const plan = status.plan;
   if (plan) {
@@ -147,6 +164,9 @@ export function statusReport(status: Status, home: (path: string) => string = (p
   if (status.paused) lines.push("Supervision is paused for this session. Run /foreman-resume to turn it back on.");
   if (status.check) lines.push(`Running check ${status.check.index + 1} of ${status.check.total}: ${status.check.command}`);
   lines.push("");
+  // Ahead of the decisions, whose number varies: the dialog does not scroll, so what runs past the screen is cut.
+  const models = modelsReport(status.models, agents, now);
+  if (models.length > 0) lines.push(...models, "");
   if (status.decisions.length === 0) {
     lines.push("No decisions recorded for this session yet.");
   } else {

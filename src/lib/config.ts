@@ -1,6 +1,6 @@
 import { ROSTER, SOLO_AGENTS, TIERS, rosterRoutes, type Tier } from "../agents/index.js";
 import { defaultLogPath, type LogConfig } from "./log.js";
-import { parseModel, type ModelRef } from "./models.js";
+import { formatModel, parseModel, type ModelRef } from "./models.js";
 
 export const INTENTS = ["trivial", "explore", "implement", "plan", "research", "discuss"] as const;
 export type Intent = (typeof INTENTS)[number];
@@ -54,6 +54,17 @@ export interface ApprovalConfig {
   readonly prefixes: readonly string[];
 }
 
+export interface FallbackConfig {
+  /**
+   * Models to serve a request with, in order, while its model is out of quota. Keyed by the requested
+   * model as `provider/model`, without a variant. Every fallback is from the same provider and appears
+   * once. A fallback's variant is the one the swapped request uses; without one, the model's default applies.
+   */
+  readonly chains: Readonly<Record<string, readonly ModelRef[]>>;
+  /** How long a model that ran out of quota is passed over before it is tried again. */
+  readonly cooldownMs: number;
+}
+
 export interface AgentOverride {
   readonly model?: ModelRef;
   readonly disabled?: boolean;
@@ -83,6 +94,7 @@ export interface ForemanConfig {
   readonly log: LogConfig;
   readonly intentGate: IntentGateConfig;
   readonly approval: ApprovalConfig;
+  readonly fallback: FallbackConfig;
 }
 
 export const DEFAULT_ROUTES: Readonly<Record<Intent, string>> = {
@@ -171,6 +183,46 @@ function resolveAgents(options: Source, warnings: string[]): AgentsConfig {
   };
 }
 
+const DEFAULT_COOLDOWN_MS = 30 * 60_000;
+
+function resolveFallback(options: Source, warnings: string[]): FallbackConfig {
+  const fallback = section(options.fallback);
+  const chains: Record<string, ModelRef[]> = {};
+  for (const [primary, value] of Object.entries(section(fallback.chains))) {
+    const label = `fallback.chains["${primary}"]`;
+    const requested = parseModel(primary);
+    if (!requested || requested.variant !== undefined) {
+      warnings.push(`${label}: the key must look like "provider/model", without a variant; ignored.`);
+      continue;
+    }
+    if (!Array.isArray(value)) {
+      warnings.push(`${label} must be a list of "provider/model" models; ignored.`);
+      continue;
+    }
+    // Quota runs out per model, whatever the variant, so a model counts once.
+    const seen = new Set([formatModel(requested)]);
+    const models: ModelRef[] = [];
+    for (const item of value) {
+      const model = parseModel(item);
+      const base = model && formatModel({ providerID: model.providerID, id: model.id });
+      if (!model || !base) {
+        warnings.push(`${label}: ${JSON.stringify(item)} must look like "provider/model" or "provider/model#variant"; ignored.`);
+      } else if (model.providerID !== requested.providerID) {
+        // OpenCode only lets a plugin serve a request with another model from the same provider.
+        warnings.push(`${label}: ${formatModel(model)} is not from provider "${requested.providerID}", and OpenCode can only switch a request within one provider; ignored.`);
+      } else if (seen.has(base)) {
+        warnings.push(`${label}: ${formatModel(model)} repeats ${base}, which is already listed or is the model itself; ignored.`);
+      } else {
+        seen.add(base);
+        models.push(model);
+      }
+    }
+    if (models.length === 0) warnings.push(`${label} has no usable fallback models; ignored.`);
+    else chains[formatModel(requested)] = models;
+  }
+  return { chains, cooldownMs: bounded(fallback.cooldownMs, DEFAULT_COOLDOWN_MS, 1_000, 7 * 24 * 60 * 60_000) };
+}
+
 /** Whether a bundled agent (or OpenCode's `explore`, which the roster relies on) is registered and not disabled. */
 export function bundledAgentAvailable(agents: AgentsConfig, id: string): boolean {
   if (agents.overrides[id]?.disabled) return false;
@@ -241,5 +293,6 @@ export function resolveConfig(
       riskThreshold: bounded(approval.riskThreshold, 0.2, 0, 1),
       prefixes: list(approval.prefixes, DEFAULT_PREFIXES),
     },
+    fallback: resolveFallback(options, warnings),
   };
 }

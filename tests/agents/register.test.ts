@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { BUILTIN_TIERS, ROSTER, TIERS } from "../../src/agents/index.js";
-import { applyAgents, assignedModels, type AgentDraft, type AgentEditor } from "../../src/agents/register.js";
+import { applyAgents, assignedModels, describeAgents, type AgentDraft, type AgentEditor } from "../../src/agents/register.js";
 import { resolveConfig } from "../../src/lib/config.js";
 
 function fakeEditor(existing: Record<string, Partial<AgentDraft>> = {}) {
@@ -225,4 +225,33 @@ test("malformed models and unknown tiers are reported and ignored", () => {
 test("routing hints name bundled agents only when they are registered", () => {
   expect(resolveConfig({}, {}).intentGate.routes.research).toContain("`librarian`");
   expect(resolveConfig({ bundledAgents: false }, {}).intentGate.routes.research).not.toContain("`librarian`");
+});
+
+test("describeAgents lists each registered agent with its tier, its model, and where the model came from", () => {
+  const { config } = agentsConfig({
+    models: { lead: "a/lead#high", fast: "a/fast" },
+    agents: { worker: { model: "a/override" }, tester: { disabled: true }, scout: { model: "b/scout" }, ghost: { disabled: true }, noted: {} },
+  });
+  const agents = describeAgents(config);
+  const by = (id: string) => agents.find((agent) => agent.id === id);
+  // Roster order, then the alias, OpenCode's own explore, and any other agent an override gives a model to.
+  expect(agents.map((agent) => agent.id)).toEqual([...ROSTER.filter((agent) => agent.id !== "tester").map((agent) => agent.id), "build", "explore", "scout"]);
+  const lead = { providerID: "a", id: "lead", variant: "high" };
+  expect(by("orchestrator")).toEqual({ id: "orchestrator", name: "Orchestrator", mode: "primary", tier: "lead", model: lead, source: "tier" });
+  expect(by("worker")).toEqual({ id: "worker", name: "Worker", mode: "subagent", tier: "standard", model: { providerID: "a", id: "override" }, source: "override" });
+  expect(by("planner")).toEqual({ id: "planner", name: "Planner", mode: "primary", tier: "reasoning", source: "inherited" });
+  expect(by("build")).toEqual({ id: "build", name: "Orchestrator", mode: "primary", tier: "lead", model: lead, source: "tier", aliasOf: "orchestrator" });
+  // Agents Foreman does not register have no mode of its own to report.
+  expect(by("explore")).toEqual({ id: "explore", name: "explore", tier: "fast", model: { providerID: "a", id: "fast" }, source: "tier" });
+  expect(by("scout")).toEqual({ id: "scout", name: "scout", model: { providerID: "b", id: "scout" }, source: "override" });
+  expect(new Map(agents.flatMap((agent) => (agent.model ? [[agent.id, agent.model] as const] : [])))).toEqual(new Map(assignedModels(config)));
+
+  // The alias follows an override on its target, and says so.
+  const overridden = describeAgents(agentsConfig({ models: { lead: "a/lead" }, agents: { orchestrator: { model: "a/own" }, build: { model: "a/ignored" } } }).config);
+  expect(overridden.find((agent) => agent.id === "build")).toMatchObject({ model: { providerID: "a", id: "own" }, source: "override", aliasOf: "orchestrator" });
+
+  // With bundled agents off there is no roster and no alias: only explore and the agents with an override.
+  const off = describeAgents(agentsConfig({ bundledAgents: false, models: { lead: "a/lead" }, agents: { build: { model: "a/b" }, explore: { disabled: true } } }).config);
+  expect(off).toEqual([{ id: "build", name: "build", model: { providerID: "a", id: "b" }, source: "override" }]);
+  expect(describeAgents(agentsConfig({ bundledAgents: false }).config)).toEqual([{ id: "explore", name: "explore", tier: "fast", source: "inherited" }]);
 });

@@ -17,7 +17,7 @@ Guide for coding agents working on `opencode-foreman`.
 - `src/commands.ts` - slash commands.
 - `src/runtime.ts` - builds gates and commands from the config; rebuilt on config change.
 - `src/rpc.ts`, `src/tui.tsx`, `src/tui/` - RPC contract and the TUI part.
-- `src/hooks/` - one file per gate or guard (`done`, `report`, `intent`, `approval`, `loop`).
+- `src/hooks/` - one file per gate or guard (`done`, `report`, `intent`, `approval`, `loop`, `fallback`).
 - `src/lib/` - shared logic (config, decision-model client, session helpers).
 - `tests/` - Bun test suite, mirroring `src/`.
 - `scripts/smoke.ts` - live scenario checks against the decision model.

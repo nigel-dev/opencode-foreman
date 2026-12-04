@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveConfig } from "../src/lib/config.js";
 import plugin from "../src/index.js";
+import { parseStatus } from "../src/rpc.js";
 import { BoundedMap, createSessionLookup, lastTurn } from "../src/lib/sessions.js";
 import { assistant, user } from "./helpers.js";
 
@@ -73,8 +74,10 @@ function fakeContext(options: Record<string, unknown>, stored = new Map<string, 
   const rpc: { status: (input: unknown) => Promise<unknown>; events: string[] } = { status: async () => undefined, events: [] };
   const agents = new Map<string, Draft>([["explore", { name: "Explore", mode: "subagent", hidden: false, permissions: [] }]]);
   const state: { defaultAgent?: string | undefined } = {};
-  const hook = async (name: string) => {
+  const handlers = new Map<string, (event: Record<string, unknown>) => unknown>();
+  const hook = async (name: string, callback: (event: Record<string, unknown>) => unknown) => {
     hooks.push(name);
+    handlers.set(name, callback);
     return { dispose: async () => {} };
   };
   const editor = {
@@ -162,11 +165,11 @@ function fakeContext(options: Record<string, unknown>, stored = new Map<string, 
       remove: async (key: string) => void stored.delete(key),
     },
   } as unknown as Setup;
-  return { ctx, hooks, agents, state, commands, rpc, registered, calls, stored, emitEvent, contexts };
+  return { ctx, hooks, handlers, agents, state, commands, rpc, registered, calls, stored, emitEvent, contexts };
 }
 
 // Hooks are always registered and consult the current config when they fire, so a config change needs no re-registration.
-const ALL_HOOKS = ["execute.before", "context", "experimental.idle", "prompt", "evaluate"];
+const ALL_HOOKS = ["execute.before", "context", "experimental.idle", "prompt", "experimental.model.resolve", "retry", "evaluate"];
 
 test("without an API key the agents are registered and the gates are not", async () => {
   const { ctx, hooks, agents, commands } = fakeContext({});
@@ -226,7 +229,7 @@ test("registers every hook once and reports which gates the config turned on", a
   expect(await none.rpc.status({})).toMatchObject({
     plan: null,
     decisions: [],
-    gates: { done: false, report: false, intent: false, approval: false, loop: false },
+    gates: { done: false, report: false, intent: false, approval: false, loop: false, fallback: false },
     decisionModel: true,
     logFile: join(root, "data", "opencode", "foreman", "decisions.jsonl"),
   });
@@ -247,6 +250,162 @@ test("config falls back to defaults for missing or invalid values and reads the 
   expect(config.doneGate).toEqual({ enabled: true, maxContinuations: 2, threshold: 0.5, checks: [], checkTimeoutMs: 120_000 });
   expect(config.approval).toMatchObject({ enabled: false, dryRun: true, riskThreshold: 0.2, prefixes: ["git status"] });
   expect(resolveConfig({ jev: { apiKey: "option-key" } }, { FOREMAN_JEV_API_KEY: "env-key" }).jev.apiKey).toBe("option-key");
+});
+
+test("fallback chains split each model on its first slash and drop invalid entries with a warning", () => {
+  expect(resolveConfig({}, {}).fallback).toEqual({ chains: {}, cooldownMs: 1_800_000 });
+
+  const warnings: string[] = [];
+  const config = resolveConfig(
+    {
+      fallback: {
+        chains: {
+          " litellm/chatgpt/gpt-6.1-sol ": [
+            "litellm/claude-opus-5-5#high",
+            "litellm/openai/gpt-6-astra",
+            "anthropic/claude-opus-5-5",
+            "litellm/claude-opus-5-5#low",
+            "litellm/claude-opus-5-5",
+            "litellm/chatgpt/gpt-6.1-sol#high",
+            "litellm/x#",
+            "nonsense",
+            7,
+          ],
+          "litellm/a#high": ["litellm/b"],
+          noslash: ["litellm/b"],
+          "litellm/c": "litellm/d",
+          "litellm/e": ["openai/f"],
+        },
+        cooldownMs: 600_000,
+      },
+    },
+    {},
+    warnings,
+  );
+  expect(config.fallback).toEqual({
+    chains: {
+      "litellm/chatgpt/gpt-6.1-sol": [
+        { providerID: "litellm", id: "claude-opus-5-5", variant: "high" },
+        { providerID: "litellm", id: "openai/gpt-6-astra" },
+      ],
+    },
+    cooldownMs: 600_000,
+  });
+  expect(warnings).toHaveLength(12);
+  expect(warnings.filter((warning) => warning.includes("can only switch a request within one provider"))).toHaveLength(2);
+  // A model counts once whatever its variant; the first entry is kept.
+  expect(warnings).toContain('fallback.chains[" litellm/chatgpt/gpt-6.1-sol "]: litellm/claude-opus-5-5#low repeats litellm/claude-opus-5-5, which is already listed or is the model itself; ignored.');
+  expect(warnings.filter((warning) => warning.includes("which is already listed or is the model itself"))).toHaveLength(3);
+  expect(warnings).toContain('fallback.chains["litellm/a#high"]: the key must look like "provider/model", without a variant; ignored.');
+  expect(warnings).toContain('fallback.chains["litellm/e"] has no usable fallback models; ignored.');
+  expect(warnings).toContain('fallback.chains["litellm/c"] must be a list of "provider/model" models; ignored.');
+  expect(resolveConfig({ fallback: { cooldownMs: 5 } }, {}).fallback.cooldownMs).toBe(1_800_000);
+});
+
+test("model fallback runs through the plugin's resolve and retry hooks without a decision model", async () => {
+  const off = fakeContext({});
+  const offCleanup = await plugin.setup(off.ctx);
+  const untouched = { sessionID: "ses_1", agent: "orchestrator", kind: "primary", model: { providerID: "litellm", id: "chatgpt/gpt-6.1-sol" } };
+  await off.handlers.get("experimental.model.resolve")?.(untouched);
+  expect(untouched.model).toEqual({ providerID: "litellm", id: "chatgpt/gpt-6.1-sol" });
+  offCleanup?.();
+
+  const { ctx, handlers, rpc } = fakeContext({ fallback: { chains: { "litellm/chatgpt/gpt-6.1-sol": ["litellm/claude-opus-5-5"] } } });
+  const cleanup = await plugin.setup(ctx);
+  const requested = { providerID: "litellm", id: "chatgpt/gpt-6.1-sol", variant: "high" };
+  const first = { sessionID: "ses_1", agent: "orchestrator", kind: "primary", model: { ...requested } };
+  await handlers.get("experimental.model.resolve")?.(first);
+  expect(first.model).toEqual(requested);
+
+  const retry: Record<string, unknown> = {
+    sessionID: "ses_1",
+    agent: "orchestrator",
+    model: first.model,
+    error: { type: "provider.quota", message: "quota", status: 429 },
+    attempt: 2,
+    decision: { retry: false },
+  };
+  await handlers.get("retry")?.(retry);
+  expect(retry.decision).toEqual({ retry: true, delay: 0 });
+
+  const second: Record<string, unknown> = { sessionID: "ses_1", agent: "orchestrator", kind: "primary", model: { ...requested } };
+  await handlers.get("experimental.model.resolve")?.(second);
+  // The fallback has no pinned variant, so the request's is dropped and the model's default applies.
+  expect(second.model).toEqual({ providerID: "litellm", id: "claude-opus-5-5" });
+
+  const status = (await rpc.status({ sessionID: "ses_1" })) as { gates: Record<string, boolean>; decisions: Array<Record<string, unknown>> };
+  expect(status.gates.fallback).toBe(true);
+  expect(status.decisions.map((decision) => [decision.gate, decision.action])).toEqual([
+    ["fallback", "fallback"],
+    ["fallback", "retry"],
+  ]);
+  expect(rpc.events.filter((name) => name === "decision")).toHaveLength(2);
+  // Both are written to the decision log; waiting for them also keeps the writes from outliving the test.
+  const logFile = join(root, "data", "opencode", "foreman", "decisions.jsonl");
+  const logged = () => (existsSync(logFile) ? readFileSync(logFile, "utf8").trim().split("\n") : []);
+  for (let waited = 0; waited < 2_000 && logged().length < 2; waited += 20) await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(logged().map((line) => (JSON.parse(line) as { detail: string }).detail)).toEqual([
+    "litellm/chatgpt/gpt-6.1-sol → litellm/claude-opus-5-5",
+    "litellm/chatgpt/gpt-6.1-sol → litellm/claude-opus-5-5",
+  ]);
+  cleanup?.();
+});
+
+test("the status lists each agent's model and its source, and no fallback state while the gate is off", async () => {
+  const { ctx, rpc } = fakeContext({
+    models: { lead: "litellm/chatgpt/gpt-6.1-sol#high", fast: "litellm/claude-haiku-5-5" },
+    agents: { worker: { model: "litellm/claude-opus-5-5#low" }, tester: { disabled: true }, scout: { model: "local/qwen-coder" } },
+  });
+  const cleanup = await plugin.setup(ctx);
+  const { models } = (await rpc.status({})) as { models: { agents: Array<Record<string, unknown>>; fallback: unknown } };
+  const by = (id: string) => models.agents.find((agent) => agent.id === id);
+  expect(by("orchestrator")).toEqual({ id: "orchestrator", name: "Orchestrator", mode: "primary", tier: "lead", model: "litellm/chatgpt/gpt-6.1-sol#high", source: "tier" });
+  expect(by("worker")).toEqual({ id: "worker", name: "Worker", mode: "subagent", tier: "standard", model: "litellm/claude-opus-5-5#low", source: "override" });
+  // No model for its tier: the agent inherits, and carries no model at all.
+  expect(by("planner")).toEqual({ id: "planner", name: "Planner", mode: "primary", tier: "reasoning", source: "inherited" });
+  expect(by("build")).toEqual({ id: "build", name: "Orchestrator", mode: "primary", tier: "lead", model: "litellm/chatgpt/gpt-6.1-sol#high", source: "tier", aliasOf: "orchestrator" });
+  expect(by("explore")).toEqual({ id: "explore", name: "explore", tier: "fast", model: "litellm/claude-haiku-5-5", source: "tier" });
+  expect(by("scout")).toEqual({ id: "scout", name: "scout", model: "local/qwen-coder", source: "override" });
+  expect(by("tester")).toBeUndefined();
+  expect(models.fallback).toEqual({ cooldownMs: 0, chains: [], exhausted: [] });
+  // The TUI's parser reads exactly what the server sends.
+  expect(parseStatus(JSON.parse(JSON.stringify(await rpc.status({}))))?.models).toEqual(JSON.parse(JSON.stringify(models)));
+  cleanup?.();
+});
+
+test("the status reports the fallback chains, the models out of quota, and what serves each chain now", async () => {
+  const SOL = "litellm/chatgpt/gpt-6.1-sol";
+  // The decision log is off so that no write outlives the test.
+  const { ctx, handlers, rpc } = fakeContext({ log: { enabled: false }, fallback: { chains: { [SOL]: ["litellm/claude-opus-5-5#high", "litellm/claude-haiku-5-5"] }, cooldownMs: 600_000 } });
+  const cleanup = await plugin.setup(ctx);
+  const fallback = async () => ((await rpc.status({})) as { models: { fallback: { cooldownMs: number; chains: unknown[]; exhausted: Array<{ model: string; since: number; until: number }> } } }).models.fallback;
+  const chain = (serving: string | null) => [{ primary: SOL, fallbacks: ["litellm/claude-opus-5-5#high", "litellm/claude-haiku-5-5"], serving }];
+  expect(await fallback()).toEqual({ cooldownMs: 600_000, chains: chain(SOL), exhausted: [] });
+
+  const fail = async (model: Record<string, unknown>) => {
+    await handlers.get("retry")?.({ sessionID: "ses_1", agent: "orchestrator", model, error: { type: "provider.quota", message: "quota", status: 429 }, attempt: 2, decision: { retry: false } });
+  };
+  const resolve = async () => {
+    const event = { sessionID: "ses_1", agent: "orchestrator", kind: "primary", model: { providerID: "litellm", id: "chatgpt/gpt-6.1-sol", variant: "high" } };
+    await handlers.get("experimental.model.resolve")?.(event);
+    return event.model;
+  };
+  const before = Date.now();
+  await fail(await resolve());
+  const first = await fallback();
+  expect(first.chains).toEqual(chain("litellm/claude-opus-5-5#high"));
+  expect(first.exhausted.map((entry) => entry.model)).toEqual([SOL]);
+  expect(first.exhausted[0]?.since).toBeGreaterThanOrEqual(before);
+  expect(first.exhausted[0]?.until).toBe((first.exhausted[0]?.since ?? 0) + 600_000);
+  // The same for a session's status as for the project's.
+  expect(((await rpc.status({ sessionID: "ses_other" })) as { models: { fallback: unknown } }).models.fallback).toEqual(first);
+
+  await fail(await resolve());
+  await fail(await resolve());
+  const last = await fallback();
+  expect(last.chains).toEqual(chain(null));
+  expect(last.exhausted.map((entry) => entry.model)).toEqual([SOL, "litellm/claude-opus-5-5", "litellm/claude-haiku-5-5"]);
+  cleanup?.();
 });
 
 test("lastTurn returns the latest request and the final assistant text after it", () => {
