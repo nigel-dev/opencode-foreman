@@ -8,6 +8,8 @@ export type Intent = (typeof INTENTS)[number];
 export interface JevConfig {
   readonly url: string;
   readonly apiKey: string | undefined;
+  /** Shell command whose output is the key; only used when no key is set. It is run by the decider, never while loading config. */
+  readonly apiKeyCommand: string | undefined;
   readonly model: string;
   readonly timeoutMs: number;
 }
@@ -244,6 +246,11 @@ export function resolveConfig(
   const approval = section(options.approval);
   const routes = section(intentGate.routes);
   const apiKey = text(jev.apiKey, text(env.FOREMAN_JEV_API_KEY, ""));
+  let apiKeyCommand = text(jev.apiKeyCommand, "");
+  if (apiKeyCommand !== "" && apiKey !== "") {
+    warnings.push("Both a decision-model API key and jev.apiKeyCommand are set; jev.apiKeyCommand is ignored.");
+    apiKeyCommand = "";
+  }
   const agents = resolveAgents(options, warnings);
   const defaultRoutes = agents.bundled ? rosterRoutes((agent) => bundledAgentAvailable(agents, agent), DEFAULT_ROUTES) : DEFAULT_ROUTES;
 
@@ -252,6 +259,7 @@ export function resolveConfig(
     jev: {
       url: text(jev.url, text(env.FOREMAN_JEV_URL, "https://api.typesafe.ai/v1/systemone")),
       apiKey: apiKey === "" ? undefined : apiKey,
+      apiKeyCommand: apiKeyCommand === "" ? undefined : apiKeyCommand,
       model: text(jev.model, text(env.FOREMAN_JEV_MODEL, "jev-latest")),
       timeoutMs: bounded(jev.timeoutMs, 3_000, 100, 60_000),
     },

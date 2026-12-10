@@ -84,17 +84,18 @@ function findFile(directory: string): string | undefined {
 
 /**
  * Only the user's global Foreman file is trusted. A project file and plugin options can both come from a
- * repository, so neither may set where the decision-model key is sent, what shell commands are approved
- * without asking, or which file the log is written to; and neither gets environment variables substituted
+ * repository, so neither may set where the decision-model key is sent, which shell command fetches that
+ * key, what shell commands are approved without asking, or which file the log is written to; and neither gets environment variables substituted
  * into its values, which would let it read a secret into text that is sent to a model.
  */
 function restrict(config: RawConfig, source: string, warnings: string[]): RawConfig {
   const restricted: Record<string, unknown> = { ...config };
   const ignored: string[] = [];
   if (isRecord(restricted.jev)) {
-    const { url, apiKey, ...jev } = restricted.jev;
+    const { url, apiKey, apiKeyCommand, ...jev } = restricted.jev;
     if (url !== undefined) ignored.push("jev.url");
     if (apiKey !== undefined) ignored.push("jev.apiKey");
+    if (apiKeyCommand !== undefined) ignored.push("jev.apiKeyCommand");
     restricted.jev = jev;
   }
   if (restricted.approval !== undefined) {

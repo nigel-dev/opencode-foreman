@@ -83,6 +83,7 @@ src/
     state.ts            # Per-session record in plugin storage: request, continuation count, pause
     operations.ts       # Cancellation for a gate run: Stop, a new request, or unload
     jev.ts              # Decision-model client (System One request and response parsing)
+    key-command.ts      # Runs jev.apiKeyCommand and returns the key it prints, or why it failed
     sessions.ts         # Root-session check, last-turn extraction, bounded per-session state
 tests/                  # Bun test suite, mirroring src/
 scripts/

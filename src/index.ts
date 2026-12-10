@@ -217,7 +217,7 @@ export default {
       }
     }
     if (!runtime.decisionModel) {
-      console.warn("[foreman] No decision-model API key (jev.apiKey or FOREMAN_JEV_API_KEY); only the loop guard, model fallback, commands, and plan tracking are active.");
+      console.warn("[foreman] No decision-model API key (jev.apiKey, FOREMAN_JEV_API_KEY, or jev.apiKeyCommand); only the loop guard, model fallback, commands, and plan tracking are active.");
     }
 
     /** Keeps a decision for the status view, writes it to the log, and tells the TUI. */

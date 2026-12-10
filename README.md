@@ -122,7 +122,7 @@ Foreman watches both locations and applies a change within a second of the file 
 
 Settings merge in this order, later wins: plugin `options` in `opencode.json`, the global file, the project file.
 
-Only the global Foreman file is trusted. A project file and plugin `options` can both come from a repository, so neither can set `jev.url` or `jev.apiKey` (where your decision-model key is sent), anything under `approval` (which shell commands run without asking), or `log.path`. Those are ignored with a warning in the server log. Put them in the global file, or use the `FOREMAN_JEV_*` environment variables.
+Only the global Foreman file is trusted. A project file and plugin `options` can both come from a repository, so neither can set `jev.url` or `jev.apiKey` (where your decision-model key is sent), `jev.apiKeyCommand` (a shell command that is run to fetch it), anything under `approval` (which shell commands run without asking), or `log.path`. Those are ignored with a warning in the server log. Put them in the global file; `jev.url` and `jev.apiKey` also have `FOREMAN_JEV_*` environment variables, but `jev.apiKeyCommand` does not.
 
 If a config file cannot be parsed, for example while you are halfway through an edit, Foreman keeps the settings already in use until the file is valid again. The gate options below can go in the same files.
 
@@ -260,7 +260,19 @@ The same settings can go in a Foreman config file. Use `{env:NAME}` to keep the 
 }
 ```
 
-The global config file wins over the `FOREMAN_JEV_*` environment variables. Set environment variables on the background service with `opencode service set env NAME value`.
+To fetch the key from a password manager or secrets tool instead, set `jev.apiKeyCommand` in the global file. It has no environment variable:
+
+```jsonc
+// ~/.config/opencode/foreman.jsonc
+{ "jev": { "apiKeyCommand": "op read op://Private/Typesafe/credential" } }
+```
+
+- The command's output, trimmed, is the key. It runs through the shell in your home directory with the OpenCode server's environment, so a tool that is not on that environment's `PATH` needs its full path. It gets 10 seconds.
+- It runs the first time the decision model is called, not at startup, and the key is kept until the config reloads. It runs again after a failed run and after the API rejects the key with HTTP 401 or 403.
+- A key (`jev.apiKey` or `FOREMAN_JEV_API_KEY`) wins: the command is never run and the server log says so.
+- If the command fails (non-zero exit, no output, more than one line of output, too much output, a timeout, or it cannot start), the decision model counts as unavailable and the gates do nothing until a later call succeeds. A failed command is run again on the next call, so one that hangs until the timeout adds that wait to every decision until it is fixed. The server log gives the reason, never the output.
+
+The global config file wins over the `FOREMAN_JEV_*` environment variables, except that `FOREMAN_JEV_API_KEY` beats a `jev.apiKeyCommand` in the global file, because any key beats the command. Set environment variables on the background service with `opencode service set env NAME value`.
 
 To route through a LiteLLM proxy, point the URL at its System One path and use the proxy's model name, for example `http://127.0.0.1:4000/v1/systemone` and `typesafe/jev-1.14.0`.
 

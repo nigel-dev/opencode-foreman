@@ -1,4 +1,5 @@
 import type { JevConfig } from "./config.js";
+import { runKeyCommand, type KeyResult } from "./key-command.js";
 
 export type Question =
   | { readonly type: "noul"; readonly instructions: string; readonly criteria?: { readonly true: string; readonly false: string } }
@@ -57,20 +58,59 @@ export function parseAnswers(body: unknown, names: readonly string[]): Answers |
 
 export type JevOutcome = { readonly ok: true } | { readonly ok: false; readonly reason: string };
 
-/** `observe` is told how each call went, so a silent failure can be shown to the user. */
-export function createJevDecider(config: JevConfig, fetchImpl: Fetch = fetch, observe: (outcome: JevOutcome) => void = () => {}): Decider | undefined {
-  const { apiKey } = config;
-  if (!apiKey) return undefined;
+/**
+ * `observe` is told how each call went, so a silent failure can be shown to the user.
+ * Without a static key, `jev.apiKeyCommand` is run on the first call and its key is kept until the API rejects it.
+ */
+export function createJevDecider(
+  config: JevConfig,
+  fetchImpl: Fetch = fetch,
+  observe: (outcome: JevOutcome) => void = () => {},
+  runCommand: (command: string) => Promise<KeyResult> = runKeyCommand,
+): Decider | undefined {
+  const { apiKey, apiKeyCommand } = config;
+  if (!apiKey && !apiKeyCommand) return undefined;
+
+  let cached: string | undefined;
+  let pending: Promise<KeyResult> | undefined;
+  /** Calls that arrive while the command runs share that one run; a failed run caches nothing. */
+  const commandKey = (command: string): Promise<KeyResult> => {
+    if (cached !== undefined) return Promise.resolve({ ok: true, key: cached });
+    pending ??= new Promise<KeyResult>((resolve) => resolve(runCommand(command)))
+      .catch((): KeyResult => {
+        // Every gate treats a missing decision as "do nothing", so a runner that throws is a failed run, not an error for the gate.
+        return { ok: false, reason: "has no key: jev.apiKeyCommand could not be run" };
+      })
+      .then((result) => {
+        pending = undefined;
+        if (result.ok) cached = result.key;
+        return result;
+      });
+    return pending;
+  };
+
   return {
     async ask(state, questions) {
+      let key = apiKey;
+      if (!key && apiKeyCommand) {
+        const result = await commandKey(apiKeyCommand);
+        if (!result.ok) {
+          // Every gate treats a missing decision as "do nothing", so a failing key command never blocks a session.
+          observe({ ok: false, reason: result.reason });
+          return undefined;
+        }
+        key = result.key;
+      }
       try {
         const response = await fetchImpl(config.url, {
           method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
           body: JSON.stringify({ model: config.model, state, questions }),
           signal: AbortSignal.timeout(config.timeoutMs),
         });
         if (!response.ok) {
+          // A command-provided key the API rejects may have been rotated, so the next call fetches it again.
+          if (!apiKey && (response.status === 401 || response.status === 403) && cached === key) cached = undefined;
           observe({ ok: false, reason: `HTTP ${response.status}` });
           return undefined;
         }

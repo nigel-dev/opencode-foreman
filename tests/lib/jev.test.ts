@@ -80,3 +80,168 @@ test("each call's outcome is reported, with the reason for a failure", async () 
     { ok: false, reason: "timed out" },
   ]);
 });
+
+const commandJev = resolveConfig({ jev: { apiKeyCommand: "fetch-key", url: "http://jev.test/v1/systemone", model: "jev-test" } }, {}).jev;
+const commandQuestion = { q: { type: "noul", instructions: "?" } } as const;
+const okBody = { answers: { q: { type: "noul", noul: 0.5 } } };
+
+/** A key command that hands out the given results in order and counts how often it ran. */
+function fakeCommand(...results: Array<{ ok: true; key: string } | { ok: false; reason: string }>) {
+  const state = { runs: 0 };
+  const run = async () => {
+    const result = results[Math.min(state.runs, results.length - 1)];
+    state.runs++;
+    if (!result) throw new Error("no result");
+    return result;
+  };
+  return { state, run };
+}
+
+test("a decider is created from a key command alone", () => {
+  expect(createJevDecider(commandJev)).toBeDefined();
+});
+
+test("with a command, the request carries the command's output and the command runs once", async () => {
+  const command = fakeCommand({ ok: true, key: "from-command" });
+  const auth: Array<string | null> = [];
+  const decider = createJevDecider(commandJev, async (_url, init) => {
+    auth.push(new Headers(init.headers).get("authorization"));
+    return Response.json(okBody);
+  }, undefined, command.run);
+  for (let call = 0; call < 3; call++) expect(await decider?.ask("s", commandQuestion)).toBeDefined();
+  expect(auth).toEqual(["Bearer from-command", "Bearer from-command", "Bearer from-command"]);
+  expect(command.state.runs).toBe(1);
+});
+
+test("a failed run resolves to undefined, reports the reason, and the next call runs the command again", async () => {
+  const command = fakeCommand({ ok: false, reason: "has no key: jev.apiKeyCommand exited with status 1" }, { ok: true, key: "k2" });
+  const outcomes: unknown[] = [];
+  const requests: string[] = [];
+  const decider = createJevDecider(commandJev, async () => {
+    requests.push("sent");
+    return Response.json(okBody);
+  }, (outcome) => void outcomes.push(outcome), command.run);
+  expect(await decider?.ask("s", commandQuestion)).toBeUndefined();
+  expect(requests).toEqual([]);
+  expect(await decider?.ask("s", commandQuestion)).toBeDefined();
+  expect(command.state.runs).toBe(2);
+  expect(outcomes).toEqual([{ ok: false, reason: "has no key: jev.apiKeyCommand exited with status 1" }, { ok: true }]);
+});
+
+test.each([401, 403])("an HTTP %d to a command-provided key makes the next call run the command again", async (status) => {
+  const command = fakeCommand({ ok: true, key: "old" }, { ok: true, key: "new" });
+  const outcomes: unknown[] = [];
+  const auth: Array<string | null> = [];
+  let calls = 0;
+  const decider = createJevDecider(commandJev, async (_url, init) => {
+    auth.push(new Headers(init.headers).get("authorization"));
+    return calls++ === 0 ? new Response("no", { status }) : Response.json(okBody);
+  }, (outcome) => void outcomes.push(outcome), command.run);
+  expect(await decider?.ask("s", commandQuestion)).toBeUndefined();
+  expect(command.state.runs).toBe(1);
+  expect(await decider?.ask("s", commandQuestion)).toBeDefined();
+  expect(command.state.runs).toBe(2);
+  expect(auth).toEqual(["Bearer old", "Bearer new"]);
+  expect(outcomes).toEqual([{ ok: false, reason: `HTTP ${status}` }, { ok: true }]);
+});
+
+test("another HTTP error does not drop a command-provided key", async () => {
+  const command = fakeCommand({ ok: true, key: "k" });
+  const decider = createJevDecider(commandJev, async () => new Response("down", { status: 503 }), undefined, command.run);
+  await decider?.ask("s", commandQuestion);
+  await decider?.ask("s", commandQuestion);
+  expect(command.state.runs).toBe(1);
+});
+
+test("a static key never runs a command, even after an HTTP 401", async () => {
+  const command = fakeCommand({ ok: true, key: "unused" });
+  const both = { ...jev, apiKeyCommand: "fetch-key" };
+  const auth: Array<string | null> = [];
+  const decider = createJevDecider(both, async (_url, init) => {
+    auth.push(new Headers(init.headers).get("authorization"));
+    return new Response("no", { status: 401 });
+  }, undefined, command.run);
+  await decider?.ask("s", commandQuestion);
+  await decider?.ask("s", commandQuestion);
+  expect(auth).toEqual(["Bearer test-key", "Bearer test-key"]);
+  expect(command.state.runs).toBe(0);
+});
+
+test("concurrent first calls share one run of the command", async () => {
+  let release: (key: string) => void = () => {};
+  const state = { runs: 0 };
+  const run = () =>
+    new Promise<{ ok: true; key: string }>((resolve) => {
+      state.runs++;
+      release = (key) => resolve({ ok: true, key });
+    });
+  const decider = createJevDecider(commandJev, async () => Response.json(okBody), undefined, run);
+  const calls = [decider?.ask("s", commandQuestion), decider?.ask("s", commandQuestion), decider?.ask("s", commandQuestion)];
+  await Promise.resolve();
+  release("shared");
+  const answers = await Promise.all(calls);
+  expect(answers.every((answer) => answer !== undefined)).toBe(true);
+  expect(state.runs).toBe(1);
+});
+
+test("a key command runner that rejects fails open and is run again on the next call", async () => {
+  let runs = 0;
+  const run = async () => {
+    runs++;
+    if (runs === 1) throw new Error("spawn exploded with secret-text");
+    return { ok: true as const, key: "k" };
+  };
+  const outcomes: unknown[] = [];
+  const decider = createJevDecider(commandJev, async () => Response.json(okBody), (outcome) => void outcomes.push(outcome), run);
+  expect(await decider?.ask("s", commandQuestion)).toBeUndefined();
+  expect(await decider?.ask("s", commandQuestion)).toBeDefined();
+  expect(runs).toBe(2);
+  expect(outcomes).toEqual([{ ok: false, reason: "has no key: jev.apiKeyCommand could not be run" }, { ok: true }]);
+});
+
+test("by default the key comes from the real key command", async () => {
+  const config = resolveConfig({ jev: { apiKeyCommand: "printf real-key", url: "http://jev.test/v1/systemone" } }, {}).jev;
+  const auth: Array<string | null> = [];
+  const decider = createJevDecider(config, async (_url, init) => {
+    auth.push(new Headers(init.headers).get("authorization"));
+    return Response.json(okBody);
+  });
+  expect(await decider?.ask("s", commandQuestion)).toBeDefined();
+  expect(auth).toEqual(["Bearer real-key"]);
+});
+
+test("a late 401 for a key that was already replaced does not drop the new key", async () => {
+  const command = fakeCommand({ ok: true, key: "old" }, { ok: true, key: "new" });
+  const auth: Array<string | null> = [];
+  const respond: Array<(response: Response) => void> = [];
+  const decider = createJevDecider(commandJev, (_url, init) =>
+    new Promise<Response>((resolve) => {
+      auth.push(new Headers(init.headers).get("authorization"));
+      respond.push(resolve);
+    }), undefined, command.run);
+  const requests = async (count: number) => {
+    for (let waited = 0; respond.length < count && waited < 2_000; waited += 5) await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(respond).toHaveLength(count);
+  };
+
+  const first = decider?.ask("s", commandQuestion);
+  const second = decider?.ask("s", commandQuestion);
+  await requests(2);
+  respond[0]?.(new Response("no", { status: 401 }));
+  await first;
+
+  const third = decider?.ask("s", commandQuestion);
+  await requests(3);
+  respond[2]?.(Response.json(okBody));
+  await third;
+  respond[1]?.(new Response("no", { status: 401 }));
+  await second;
+
+  const fourth = decider?.ask("s", commandQuestion);
+  await requests(4);
+  respond[3]?.(Response.json(okBody));
+  await fourth;
+
+  expect(auth).toEqual(["Bearer old", "Bearer old", "Bearer new", "Bearer new"]);
+  expect(command.state.runs).toBe(2);
+});

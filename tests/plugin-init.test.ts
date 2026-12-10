@@ -244,6 +244,7 @@ test("config falls back to defaults for missing or invalid values and reads the 
   expect(config.jev).toEqual({
     url: "http://127.0.0.1:4000/v1/systemone",
     apiKey: "env-key",
+    apiKeyCommand: undefined,
     model: "typesafe/jev-1.14.0",
     timeoutMs: 3_000,
   });
@@ -671,4 +672,51 @@ test("a write still in flight in an unloaded plugin instance cannot replace a ne
   for (let turn = 0; turn < 50; turn++) await Promise.resolve();
   expect(first.stored.get("session/ses_x/request")).toEqual({ id: "m2", text: "second" });
   cleanupSecond?.();
+});
+
+test("jev.apiKeyCommand is read from the config, and a blank or non-string value is unset", () => {
+  expect(resolveConfig({ jev: { apiKeyCommand: "  pass show jev  " } }, {}).jev.apiKeyCommand).toBe("pass show jev");
+  expect(resolveConfig({ jev: { apiKeyCommand: "   " } }, {}).jev.apiKeyCommand).toBeUndefined();
+  expect(resolveConfig({ jev: { apiKeyCommand: 5 } }, {}).jev.apiKeyCommand).toBeUndefined();
+  expect(resolveConfig({}, { FOREMAN_JEV_API_KEY_COMMAND: "printf x" }).jev.apiKeyCommand).toBeUndefined();
+});
+
+test("a key wins over jev.apiKeyCommand, with a warning, and the command is dropped", () => {
+  for (const [options, env] of [
+    [{ jev: { apiKey: "k", apiKeyCommand: "printf x" } }, {}],
+    [{ jev: { apiKeyCommand: "printf x" } }, { FOREMAN_JEV_API_KEY: "k" }],
+  ] as const) {
+    const warnings: string[] = [];
+    const config = resolveConfig(options, env, warnings);
+    expect(config.jev.apiKey).toBe("k");
+    expect(config.jev.apiKeyCommand).toBeUndefined();
+    expect(warnings).toEqual(["Both a decision-model API key and jev.apiKeyCommand are set; jev.apiKeyCommand is ignored."]);
+  }
+  const quiet: string[] = [];
+  resolveConfig({ jev: { apiKeyCommand: "printf x" } }, {}, quiet);
+  expect(quiet).toEqual([]);
+});
+
+test("a command in the global file turns the decision model and its gates on without running it", async () => {
+  const marker = join(root, "ran");
+  writeFileSync(join(root, "global", "foreman.json"), JSON.stringify({ jev: { apiKeyCommand: `printf x > ${marker}; printf key` } }));
+  const { ctx, rpc } = fakeContext({});
+  const cleanup = await plugin.setup(ctx);
+  expect(await rpc.status({})).toMatchObject({ decisionModel: true, gates: { done: true, report: true, intent: true } });
+  expect(existsSync(marker)).toBe(false);
+  cleanup?.();
+});
+
+test("a command in a project file or in plugin options leaves the decision model off", async () => {
+  writeFileSync(join(root, "project", ".opencode", "foreman.json"), JSON.stringify({ jev: { apiKeyCommand: "printf key" } }));
+  const fromProject = fakeContext({});
+  const first = await plugin.setup(fromProject.ctx);
+  expect(await fromProject.rpc.status({})).toMatchObject({ decisionModel: false, gates: { done: false, report: false, intent: false } });
+  first?.();
+
+  rmSync(join(root, "project", ".opencode", "foreman.json"));
+  const fromOptions = fakeContext({ jev: { apiKeyCommand: "printf key" } });
+  const second = await plugin.setup(fromOptions.ctx);
+  expect(await fromOptions.rpc.status({})).toMatchObject({ decisionModel: false, gates: { done: false, report: false, intent: false } });
+  second?.();
 });
